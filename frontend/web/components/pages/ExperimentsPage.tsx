@@ -1,16 +1,16 @@
 import { FC, useCallback, useEffect, useState } from 'react'
 import { useHistory } from 'react-router-dom'
-import Utils from 'common/utils/utils'
+import { useExperimentationEnabled } from 'common/hooks/useExperimentationEnabled'
 import { useRouteContext } from 'components/providers/RouteContext'
 import { useGetExperimentsQuery } from 'common/services/useExperiment'
 import { useGetWarehouseConnectionsQuery } from 'common/services/useWarehouseConnection'
 import { ExperimentStatus } from 'common/types/responses'
 import useDebouncedSearch from 'common/useDebouncedSearch'
 import Button from 'components/base/forms/Button'
+import EmptyState from 'components/EmptyState'
 import PageTitle from 'components/PageTitle'
 import Paging from 'components/Paging'
 import CreateExperimentWizard from 'components/experiments/CreateExperimentWizard'
-import ExperimentsFakeDoor from 'components/experiments/ExperimentsFakeDoor'
 import ExperimentsTable from 'components/experiments/ExperimentsTable'
 import ExperimentsListControls from 'components/experiments/ExperimentsListControls'
 import {
@@ -38,7 +38,14 @@ const ExperimentsPage: FC = () => {
     setIsCreating(false)
   }, [environmentId])
 
-  const { data: experimentsData, isLoading } = useGetExperimentsQuery(
+  const { enabled: hasExperiments, isLoading: isLoadingFeature } =
+    useExperimentationEnabled()
+
+  const {
+    data: experimentsData,
+    error: experimentsError,
+    isLoading,
+  } = useGetExperimentsQuery(
     {
       environmentId: environmentId ?? '',
       page,
@@ -46,15 +53,21 @@ const ExperimentsPage: FC = () => {
       q: search || undefined,
       status: activeTab !== 'all' ? activeTab : undefined,
     },
-    { skip: !environmentId },
+    { skip: !environmentId || !hasExperiments },
   )
 
-  const { data: warehouseConnections, isLoading: isLoadingWarehouse } =
-    useGetWarehouseConnectionsQuery(
-      { environmentId: environmentId ?? '', exclude_event_stats: true },
-      { skip: !environmentId },
-    )
+  const {
+    data: warehouseConnections,
+    error: warehouseError,
+    isLoading: isLoadingWarehouse,
+  } = useGetWarehouseConnectionsQuery(
+    { environmentId: environmentId ?? '', exclude_event_stats: true },
+    { skip: !environmentId || !hasExperiments },
+  )
 
+  const isForbidden = [experimentsError, warehouseError].some(
+    (error) => error && 'status' in error && error.status === 403,
+  )
   const hasWarehouse = (warehouseConnections?.length ?? 0) > 0
   const experiments = experimentsData?.results
     ?.slice()
@@ -79,25 +92,26 @@ const ExperimentsPage: FC = () => {
     [statusCounts],
   )
 
-  if (!environmentId || !projectId) return null
-
-  const hasExperiments = Utils.getFlagsmithHasFeature('experimental_flags')
-  const hasFakeDoor = Utils.getFlagsmithHasFeature('experiments_fake_door')
-
-  if (!Utils.isOrgOnFreePlan() && !hasExperiments && hasFakeDoor) {
-    return (
-      <div data-test='experiments-page' className='app-container container'>
-        <PageTitle title='Experiments' />
-        <ExperimentsFakeDoor />
-      </div>
-    )
-  }
+  if (!environmentId || !projectId || isLoadingFeature) return null
 
   if (!hasExperiments) {
     history.replace(
       `/project/${projectId}/environment/${environmentId}/features`,
     )
     return null
+  }
+
+  if (isForbidden) {
+    return (
+      <div className='app-container container'>
+        <PageTitle title='Experiments' />
+        <EmptyState
+          icon='lock'
+          title='You do not have permission to view this page'
+          description='Only environment admins can see them.'
+        />
+      </div>
+    )
   }
 
   if (isCreating) {

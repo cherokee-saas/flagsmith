@@ -2,8 +2,7 @@ import React, { FC } from 'react'
 import { FeatureState, ProjectFlag } from 'common/types/responses'
 import FeatureValueTab from './FeatureValueTab'
 import FeatureSettingsTab from './FeatureSettingsTab'
-import ErrorMessage from 'components/ErrorMessage'
-import WarningMessage from 'components/WarningMessage'
+import Banner from 'components/base/Banner'
 import { useHasPermission } from 'common/providers/Permission'
 import { ProjectPermission } from 'common/types/permissions.types'
 import InfoMessage from 'components/InfoMessage'
@@ -13,6 +12,7 @@ type CreateFeatureTabProps = {
   projectId: number
   error: any
   featureState: FeatureState
+  storedFeatureState?: FeatureState
   overrideFeatureState?: FeatureState
   projectFlag: ProjectFlag | null
   identity?: string
@@ -45,6 +45,7 @@ const CreateFeatureTab: FC<CreateFeatureTabProps> = ({
   ownerIds,
   projectFlag,
   projectId,
+  storedFeatureState,
 }) => {
   const { permission: createFeature } = useHasPermission({
     id: projectId,
@@ -65,15 +66,24 @@ const CreateFeatureTab: FC<CreateFeatureTabProps> = ({
 
   return (
     <>
-      <ErrorMessage error={featureError} />
-      <WarningMessage warningMessage={featureWarning} />
+      {!!featureError && (
+        <Banner type='error' className='mb-3'>
+          {featureError}
+        </Banner>
+      )}
+      {!!featureWarning && (
+        <Banner type='warning' className='mb-3'>
+          {featureWarning}
+        </Banner>
+      )}
       {!!projectFlag && (
         <>
           {preventFlagDefaults && (
-            <InfoMessage collapseId='create-flag'>
-              This will create the feature for <strong>all environments</strong>
-              , you can edit the feature's enabled state and value per
-              environment once the feature is created.
+            <InfoMessage collapseId='prevent-flag-defaults'>
+              This project <strong>prevents flag defaults</strong>, so the
+              feature starts disabled with no value in{' '}
+              <strong>all environments</strong>. Set its enabled state and value
+              per environment once it is created.
             </InfoMessage>
           )}
           <FeatureValueTab
@@ -81,8 +91,10 @@ const CreateFeatureTab: FC<CreateFeatureTabProps> = ({
             projectId={projectId}
             identity={identity}
             noPermissions={noPermissions}
+            preventFlagDefaults={preventFlagDefaults}
             projectFlag={projectFlag}
             featureState={overrideFeatureState || featureState}
+            storedFeatureState={storedFeatureState}
             onEnvironmentFlagChange={onEnvironmentFlagChange}
             onProjectFlagChange={onProjectFlagChange}
             onRemoveMultivariateOption={onRemoveMultivariateOption}

@@ -1,4 +1,6 @@
-from typing import Literal, TypedDict
+from typing import Literal
+
+from typing_extensions import TypedDict
 
 ExposureGranularity = Literal["hour", "day"]
 
@@ -38,12 +40,16 @@ class SnowflakeConfig(TypedDict):
 
 SNOWFLAKE_DEFAULTS: SnowflakeConfig = {
     "account_identifier": "",
-    "warehouse": "COMPUTE_WH",
+    "warehouse": "FLAGSMITH_WH",
     "database": "FLAGSMITH",
-    "schema": "ANALYTICS",
-    "role": "FLAGSMITH_LOADER",
+    "schema": "FLAGSMITH_EXP",
+    "role": "FLAGSMITH_ROLE",
     "user": "FLAGSMITH_SERVICE",
 }
+
+
+class SnowflakeCredentials(TypedDict):
+    private_key: str
 
 
 class ClickHouseConfig(TypedDict):
@@ -66,3 +72,60 @@ CLICKHOUSE_DEFAULTS: ClickHouseConfig = {
 
 class ClickHouseCredentials(TypedDict):
     password: str
+
+
+class DatabricksConfig(TypedDict):
+    host: str
+    workspace_id: str
+    region: str
+    warehouse_id: str
+    catalog: str
+    schema: str
+
+
+DATABRICKS_DEFAULTS: DatabricksConfig = {
+    "host": "",
+    "workspace_id": "",
+    "region": "",
+    "warehouse_id": "",
+    "catalog": "",
+    "schema": "flagsmith_exp",
+}
+
+
+class DatabricksCredentials(TypedDict):
+    client_id: str
+    client_secret: str
+
+
+class PostgresConfig(TypedDict):
+    host: str
+    port: int
+    database: str
+    schema: str
+    username: str
+    sslmode: str
+
+
+POSTGRES_DEFAULTS: PostgresConfig = {
+    "host": "",
+    "port": 5432,
+    "database": "",
+    "schema": "flagsmith_exp",
+    "username": "",
+    "sslmode": "require",
+}
+
+
+class PostgresCredentials(TypedDict):
+    password: str
+
+
+class RejectedSDKEvent(TypedDict):
+    index: int
+    error: str
+
+
+class SDKEventBatchResult(TypedDict):
+    accepted: int
+    rejected: list[RejectedSDKEvent]

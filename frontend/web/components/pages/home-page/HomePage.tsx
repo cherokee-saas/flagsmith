@@ -12,7 +12,7 @@ import ForgotPasswordModal from 'components/modals/ForgotPasswordModal'
 import Card from 'components/Card'
 import NavIconSmall from 'components/icons/NavIconSmall'
 import ConfigProvider from 'common/providers/ConfigProvider'
-import Constants from 'common/constants'
+import Constants, { PASSWORD_CHANGED_SESSION_KEY } from 'common/constants'
 import ErrorMessage from 'components/ErrorMessage'
 import Button from 'components/base/forms/Button'
 import PasswordRequirements from 'components/PasswordRequirements'
@@ -37,7 +37,9 @@ import { LoginRequest, RegisterRequest } from 'common/types/requests'
 import { useGetBuildVersionQuery } from 'common/services/useBuildVersion'
 import { useUTMs } from 'common/useUTMs'
 import useSignupExperiment from 'common/useSignupExperiment'
+import { storageGet } from 'common/safeLocalStorage'
 
+type LoginLocationState = { isGettingStarted?: boolean } | undefined
 type EmailFieldError = string | string[]
 type EmailError = { email?: EmailFieldError } | undefined
 
@@ -69,6 +71,11 @@ const isEmailTaken = (
     message?.toLowerCase().includes('already exists'),
   )
 }
+
+const EMAIL_NOT_VERIFIED_ERROR_KEY = 'email_not_verified'
+
+const requiresEmailVerification = (error?: Record<string, unknown> | null) =>
+  !!error?.[EMAIL_NOT_VERIFIED_ERROR_KEY]
 
 // The banner is only for errors with no field to attach to.
 const SIGNUP_FIELDS = ['email', 'first_name', 'last_name', 'password']
@@ -103,6 +110,15 @@ const HomePage: React.FC = () => {
   // component, so '' would match a login error that arrived before any signup.
   const [submittedEmail, setSubmittedEmail] = useState<string | null>(null)
   const [emailAlreadyRegistered, setEmailAlreadyRegistered] = useState(false)
+  const [passwordChanged] = useState(
+    () => sessionStorage.getItem(PASSWORD_CHANGED_SESSION_KEY) === 'true',
+  )
+  useEffect(() => {
+    sessionStorage.removeItem(PASSWORD_CHANGED_SESSION_KEY)
+  }, [])
+  // Set by EmailActivationPage on the redirect it makes here.
+  const isGettingStarted = !!(location.state as LoginLocationState)
+    ?.isGettingStarted
 
   const [samlError, setLocalError] = useState(false)
   const [samlLoading, setSamlLoading] = useState(false)
@@ -121,26 +137,11 @@ const HomePage: React.FC = () => {
     API.setCookie('marketing_consent_given', 'true')
   }, [])
 
-  const addAlbacross = () => {
-    // @ts-ignore
-    window._nQc = Project.albacross
-    const script = document.createElement('script')
-    script.type = 'text/javascript'
-    script.async = true
-    script.src = 'https://serve.albacross.com/track.js'
-    script.id = 'albacross'
-    document.body.appendChild(script)
-  }
-
   useEffect(() => {
     if (!E2E) {
       const emailField = (document.querySelector('input[name="firstName"]') ||
         document.querySelector('input[name="email"]')) as HTMLInputElement
       emailField?.focus()
-    }
-
-    if (Project.albacross && location.pathname.indexOf('signup') !== -1) {
-      addAlbacross()
     }
   }, [location.pathname])
 
@@ -149,9 +150,6 @@ const HomePage: React.FC = () => {
     const plan = params.plan
     if (plan) {
       API.setCookie('plan', plan)
-    }
-    if (Project.albacross && location.pathname.indexOf('signup') !== -1) {
-      addAlbacross()
     }
     if (document.location.href.includes('oauth')) {
       const oAuthUtms = Utils.getUtmsFromUrl(document.location.href)
@@ -236,6 +234,15 @@ const HomePage: React.FC = () => {
     : ''
   // Pushed rather than replaced, so Back returns to the signup form with what
   // was typed still in it.
+  useEffect(() => {
+    if (requiresEmailVerification(AccountStore.error)) {
+      // Sticky until a successful load, so clear it or returning here would
+      // redirect straight back out.
+      AccountStore.error = null
+      history.replace('/check-email', { email: AccountStore.lastLoginEmail })
+    }
+  }, [history])
+
   const goToLoginAsRegistered = useCallback(() => {
     setEmailAlreadyRegistered(true)
     history.push(`/login${redirect}`)
@@ -366,7 +373,14 @@ const HomePage: React.FC = () => {
     }
   }
   return (
-    <AccountProvider>
+    <AccountProvider
+      onSave={() => {
+        const pendingEmail = AccountStore.pendingEmailVerification
+        if (pendingEmail) {
+          history.push('/check-email', { email: pendingEmail })
+        }
+      }}
+    >
       {(
         {
           error,
@@ -378,7 +392,7 @@ const HomePage: React.FC = () => {
           register,
         }: {
           register: (data: RegisterRequest, isInvite: boolean) => void
-          login: (data: LoginRequest) => void
+          login: (data: LoginRequest & { isGettingStarted?: boolean }) => void
         },
       ) => (
         <div
@@ -452,12 +466,13 @@ const HomePage: React.FC = () => {
                             )}
                             {!preventEmailPassword && (
                               <form
+                                key='login'
                                 id='form'
                                 name='form'
                                 onSubmit={(e) => {
                                   e.preventDefault()
                                   setEmailAlreadyRegistered(false)
-                                  login({ email, password })
+                                  login({ email, isGettingStarted, password })
                                 }}
                               >
                                 {emailAlreadyRegistered && (
@@ -468,6 +483,17 @@ const HomePage: React.FC = () => {
                                     <p className='notification__text mb-0'>
                                       You already have an account, log in to
                                       continue
+                                    </p>
+                                  </div>
+                                )}
+                                {passwordChanged && (
+                                  <div className='notification d-flex align-items-center justify-content-center gap-2 mb-3'>
+                                    <span className='notification__icon d-flex'>
+                                      <Icon name='info-outlined' width={20} />
+                                    </span>
+                                    <p className='notification__text mb-0'>
+                                      Your password has been changed, log in
+                                      again to continue
                                     </p>
                                   </div>
                                 )}
@@ -519,6 +545,7 @@ const HomePage: React.FC = () => {
                                     type='password'
                                     data-test='password'
                                     id='password'
+                                    value={password}
                                   />
                                   {!disableForgotPassword && (
                                     <div className='d-flex justify-content-end mb-2'>
@@ -550,6 +577,9 @@ const HomePage: React.FC = () => {
                                   </div>
                                 </fieldset>
                                 {!emailAlreadyRegistered &&
+                                  !requiresEmailVerification(
+                                    AccountStore.error,
+                                  ) &&
                                   (AccountStore.error || samlError) && (
                                     <div
                                       id='error-alert'
@@ -604,6 +634,7 @@ const HomePage: React.FC = () => {
                           )}
                           {!preventEmailPassword && (
                             <form
+                              key='signup'
                               id='form'
                               name='form'
                               onSubmit={(e) => {
@@ -612,6 +643,9 @@ const HomePage: React.FC = () => {
                                   document.location.href.indexOf('invite') !==
                                   -1
                                 setSubmittedEmail(email)
+                                const signupAnonymousId =
+                                  signupVariant &&
+                                  storageGet('signup_anonymous_id')
                                 register(
                                   {
                                     email,
@@ -621,6 +655,9 @@ const HomePage: React.FC = () => {
                                       marketingConsentGiven,
                                     password,
                                     ...(utms && { utm_data: utms }),
+                                    ...(signupAnonymousId && {
+                                      signup_anonymous_id: signupAnonymousId,
+                                    }),
                                   },
                                   isInvite,
                                 )
@@ -679,6 +716,7 @@ const HomePage: React.FC = () => {
                                   className='input-default full-width'
                                   type='text'
                                   id='firstName'
+                                  value={firstName}
                                 />
                                 <InputGroup
                                   title='Last Name'
@@ -696,6 +734,7 @@ const HomePage: React.FC = () => {
                                   className='input-default full-width'
                                   type='text'
                                   id='lastName'
+                                  value={lastName}
                                 />
                                 <InputGroup
                                   title='Email Address'
@@ -717,6 +756,7 @@ const HomePage: React.FC = () => {
                                   className='input-default full-width'
                                   type='email'
                                   id='email'
+                                  value={email}
                                 />
                                 {blockGenericEmailDomain ? (
                                   <ErrorMessage error='Please use your work email address to create your account.' />
@@ -745,6 +785,7 @@ const HomePage: React.FC = () => {
                                   className='input-default full-width'
                                   type='password'
                                   id='password'
+                                  value={password}
                                 />
                                 <PasswordRequirements
                                   password={password}

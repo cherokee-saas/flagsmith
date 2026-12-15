@@ -2,24 +2,24 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import TYPE_CHECKING, Generic, TypeVar
 
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from django.utils import timezone
 from django_lifecycle import (  # type: ignore[import-untyped]
-    AFTER_CREATE,
-    AFTER_DELETE,
+    AFTER_UPDATE,
     LifecycleModelMixin,
     hook,
 )
 
-from core.fields import EncryptedJSONField
 from core.models import SoftDeleteExportableModel
 from environments.models import Environment
+from experimentation.constants import WAREHOUSE_CONNECTION_NAME_MAX_LENGTH
 from experimentation.dataclasses import (
     ExposuresSummary,
     ResultsSummary,
     WarehouseEventStats,
 )
+from experimentation.fields import EncryptedJSONField
 from experimentation.types import MetricDefinition
 
 # A computation's payload is the serialised form of its summary dataclass; the
@@ -31,6 +31,8 @@ class WarehouseType(models.TextChoices):
     FLAGSMITH = "flagsmith", "Flagsmith"
     SNOWFLAKE = "snowflake", "Snowflake"
     CLICKHOUSE = "clickhouse", "ClickHouse"
+    DATABRICKS = "databricks", "Databricks"
+    POSTGRES = "postgres", "PostgreSQL"
 
 
 class WarehouseConnectionStatus(models.TextChoices):
@@ -56,7 +58,7 @@ class WarehouseConnection(LifecycleModelMixin, SoftDeleteExportableModel):  # ty
         default=WarehouseConnectionStatus.CREATED,
     )
     status_detail = models.CharField(max_length=255, null=True, blank=True)
-    name = models.CharField(max_length=255)
+    name = models.CharField(max_length=WAREHOUSE_CONNECTION_NAME_MAX_LENGTH)
     config: models.JSONField[dict[str, object] | None, dict[str, object] | None] = (
         models.JSONField(null=True, blank=True)
     )
@@ -76,81 +78,59 @@ class WarehouseConnection(LifecycleModelMixin, SoftDeleteExportableModel):  # ty
             ),
         ]
 
-    @hook(AFTER_CREATE)  # type: ignore[misc]
-    def sync_to_ingestion_on_create(self) -> None:
-        from experimentation.tasks import (
-            provision_external_warehouse_ingestion_infrastructure,
-            write_environment_ingestion_keys,
-        )
-
-        if self.warehouse_type == WarehouseType.FLAGSMITH:
-            write_environment_ingestion_keys.delay(
-                kwargs={"environment_id": self.environment_id},
-            )
-            return
-
-        provision_external_warehouse_ingestion_infrastructure.delay(
-            kwargs={"environment_id": self.environment_id},
-        )
-
-    @hook(AFTER_DELETE)  # type: ignore[misc]
-    def sync_to_ingestion_on_delete(self) -> None:
-        from experimentation.tasks import remove_environment_ingestion_keys
-
-        remove_environment_ingestion_keys.delay(
-            kwargs={"environment_id": self.environment_id},
-        )
+    @hook(  # type: ignore[misc]
+        AFTER_UPDATE,
+        when_any=["warehouse_type", "config", "credentials"],
+        has_changed=True,
+    )
+    def clear_delivery_status(self) -> None:
+        WarehouseDeliveryStatus.objects.filter(connection=self).delete()
 
 
-class IngestionInfrastructureStatus(models.TextChoices):
-    PENDING = "pending", "Pending"
-    CREATED = "created", "Created"
-    ERRORED = "errored", "Errored"
+class WarehouseDeliveryStatus(models.Model):
+    """Updated by the warehouse-delivery service after each delivery."""
 
-
-class OrganisationIngestionInfrastructure(models.Model):
-    organisation = models.OneToOneField(
-        "organisations.Organisation",
-        on_delete=models.DO_NOTHING,
-        related_name="ingestion_infrastructure",
+    connection = models.OneToOneField(
+        WarehouseConnection,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="delivery_status",
     )
     status = models.CharField(
         max_length=50,
-        choices=IngestionInfrastructureStatus.choices,
-        default=IngestionInfrastructureStatus.PENDING,
+        choices=WarehouseConnectionStatus.choices,
     )
-    bucket_name = models.CharField(max_length=255, null=True, blank=True)
-    stream_name = models.CharField(max_length=255, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    detail = models.TextField(null=True, blank=True)
+    updated_at = models.DateTimeField()
 
 
-class WarehouseDeliveryOutcome(models.TextChoices):
-    DELIVERED = "delivered", "Delivered"
-    REJECTED = "rejected", "Rejected"
+class SDKExperimentationEvent(models.Model):
+    """Columns match experimentation/warehouses/sql/postgres/events.sql, so the same
+    queries read both."""
 
-
-class WarehouseDeliveryLog(models.Model):
-    connection = models.ForeignKey(
-        WarehouseConnection,
-        on_delete=models.CASCADE,
-        related_name="delivery_logs",
-    )
-    # S3's own key length limit.
-    s3_key = models.CharField(max_length=1024)
-    outcome = models.CharField(
-        max_length=50,
-        choices=WarehouseDeliveryOutcome.choices,
-    )
-    rows_count = models.PositiveIntegerField(null=True, blank=True)
-    error = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    id = models.BigAutoField(primary_key=True)
+    environment_key = models.TextField()
+    event = models.TextField()
+    feature_name = models.TextField(null=True)
+    timestamp = models.DateTimeField()
+    collected_at = models.DateTimeField(null=True)
+    identifier = models.TextField()
+    value = models.TextField(null=True)
+    traits = models.TextField(null=True)
+    metadata = models.TextField(null=True)
+    sdk_language = models.TextField(null=True)
+    sdk_version = models.TextField(null=True)
 
     class Meta:
         indexes = [
-            models.Index(fields=["connection", "created_at"]),
-            # Serves the retention cleanup, which filters on created_at alone.
-            models.Index(fields=["created_at"]),
+            models.Index(
+                fields=["environment_key", "event", "feature_name", "timestamp"],
+                name="sdk_exp_event_feature_idx",
+            ),
+            models.Index(
+                fields=["environment_key", "event", "identifier", "timestamp"],
+                name="sdk_exp_event_identifier_idx",
+            ),
         ]
 
 
@@ -159,6 +139,12 @@ class ExperimentStatus(models.TextChoices):
     RUNNING = "running", "Running"
     PAUSED = "paused", "Paused"
     COMPLETED = "completed", "Completed"
+
+
+class RolloutDecision(models.TextChoices):
+    CONTROL = "control", "Control"
+    VARIANT = "variant", "Variant"
+    DISABLE = "disable", "Disable"
 
 
 class AudienceMatch(models.TextChoices):
@@ -196,6 +182,19 @@ class Experiment(LifecycleModelMixin, SoftDeleteExportableModel):  # type: ignor
     updated_at = models.DateTimeField(auto_now=True)
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
+    rollout_decision = models.CharField(
+        max_length=50,
+        choices=RolloutDecision.choices,
+        null=True,
+        blank=True,
+    )
+    rollout_variant = models.ForeignKey(
+        "multivariate.MultivariateFeatureOption",
+        on_delete=models.SET_NULL,
+        related_name="+",
+        null=True,
+        blank=True,
+    )
     rollout_segment = models.OneToOneField(
         "segments.Segment",
         on_delete=models.SET_NULL,
@@ -218,6 +217,17 @@ class Experiment(LifecycleModelMixin, SoftDeleteExportableModel):  # type: ignor
                 name="unique_active_experiment_per_feature_env",
             ),
         ]
+
+    @hook(AFTER_UPDATE, when_any=["status", "name"], has_changed=True)  # type: ignore[misc]
+    def rebuild_environment_document(self) -> None:
+        from environments.tasks import rebuild_environment_document
+
+        environment_id = self.environment_id
+        transaction.on_commit(
+            lambda: rebuild_environment_document.delay(
+                kwargs={"environment_id": environment_id},
+            )
+        )
 
 
 class ExperimentComputation(models.Model, Generic[SummaryT]):
@@ -349,5 +359,33 @@ class ExperimentMetric(models.Model):
             models.UniqueConstraint(
                 fields=["experiment", "metric"],
                 name="metric_attached_once_per_experiment",
+            ),
+        ]
+
+
+class ExperimentationUsageDaily(models.Model):
+    """An environment's monthly tracked users, one UTC day per row, for
+    product analytics. Rows exist only for days with exposures."""
+
+    day = models.DateField()
+    organisation = models.ForeignKey(
+        "organisations.Organisation",
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+    environment = models.ForeignKey(
+        Environment,
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+    mtu_day = models.PositiveIntegerField()
+    mtu_month_to_date = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            # Day first, so the same index serves replacing a month's rows.
+            models.UniqueConstraint(
+                fields=["day", "environment"],
+                name="unique_environment_usage_per_day",
             ),
         ]

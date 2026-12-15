@@ -1,18 +1,20 @@
 import React, { FC } from 'react'
 import NavSubLink from 'components/navigation/NavSubLink'
-import { apps, statsChart } from 'ionicons/icons'
+import { apps } from 'ionicons/icons'
 import Utils from 'common/utils/utils'
 import UsersIcon from 'components/icons/UsersIcon'
 import AccountStore from 'common/stores/account-store'
 import Project from 'common/project'
 import Icon from 'components/icons/Icon'
 import OverflowNav from 'components/navigation/OverflowNav'
+import AuditLogIcon from 'components/icons/AuditLogIcon'
 
 type OrganisationNavType = {}
 
 const OrganisationNavbar: FC<OrganisationNavType> = ({}) => {
   return (
     <OverflowNav
+      label='More organisation pages'
       gap={3}
       key={AccountStore.getOrganisation()?.id}
       containerClassName='px-2 pb-1 pb-md-0 pb-mb-0 bg-faint'
@@ -27,7 +29,7 @@ const OrganisationNavbar: FC<OrganisationNavType> = ({}) => {
       </NavSubLink>
       <NavSubLink
         data-test='users-and-permissions'
-        icon={<UsersIcon />}
+        icon={<UsersIcon fill='currentColor' />}
         id='permissions-link'
         to={`/organisation/${AccountStore.getOrganisation().id}/permissions`}
       >
@@ -35,13 +37,23 @@ const OrganisationNavbar: FC<OrganisationNavType> = ({}) => {
       </NavSubLink>
       {!Project.disableAnalytics && AccountStore.isAdmin() && (
         <NavSubLink
-          icon={statsChart}
+          icon={<Icon name='bar-chart' />}
           id='permissions-link'
           to={`/organisation/${AccountStore.getOrganisation().id}/usage`}
         >
           Usage
         </NavSubLink>
       )}
+      {AccountStore.isAdmin() &&
+        Utils.getFlagsmithHasFeature('organisation_audit_log') && (
+          <NavSubLink
+            icon={<AuditLogIcon fill='currentColor' />}
+            id='organisation-audit-log-link'
+            to={`/organisation/${AccountStore.getOrganisation().id}/audit-log`}
+          >
+            Audit Log
+          </NavSubLink>
+        )}
       {AccountStore.isAdmin() &&
         Utils.getFlagsmithHasFeature('organisation_integrations') && (
           <NavSubLink

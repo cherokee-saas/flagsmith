@@ -1,5 +1,7 @@
 import { FC } from 'react'
+import IconButton from 'components/base/IconButton'
 import {
+  PostgresConfig,
   WarehouseConnection,
   WarehouseConnectionStatus,
   WarehouseType,
@@ -8,10 +10,31 @@ import ColorSwatch from 'components/ColorSwatch'
 import Tooltip from 'components/Tooltip'
 import Icon from 'components/icons/Icon'
 import Button from 'components/base/forms/Button'
+import Utils from 'common/utils/utils'
 import WarehouseEventCodeHelp from './WarehouseEventCodeHelp'
 import WarehouseSetupSqlHelp from './WarehouseSetupSqlHelp'
 import { CLICKHOUSE_DEFAULTS } from './clickhouseConfig'
+import {
+  CLICKHOUSE_SETUP_SQL_LABEL,
+  getClickHouseSetupSql,
+} from './clickhouseSetupSql'
+import {
+  DATABRICKS_SETUP_SQL_LABEL,
+  getDatabricksSetupSql,
+} from './databricksSetupSql'
+import {
+  getPostgresSetupSql,
+  POSTGRES_SETUP_SQL_LABEL,
+} from './postgresSetupSql'
+import {
+  getSnowflakeSetupSql,
+  SNOWFLAKE_SETUP_SQL_LABEL,
+} from './snowflakeSetupSql'
 import WarehouseStats from './WarehouseStats'
+import {
+  isFlagsmithDatabaseConnection,
+  shouldShowSendFirstEvent,
+} from './warehouseTypes'
 
 type WarehouseConnectionCardProps = {
   connection: WarehouseConnection
@@ -39,7 +62,17 @@ const STATUS_LABEL: Record<WarehouseConnectionStatus, string> = {
 
 const TYPE_LABEL: Partial<Record<WarehouseType, string>> = {
   clickhouse: 'ClickHouse',
+  databricks: 'Databricks',
+  postgres: 'PostgreSQL',
   snowflake: 'Snowflake',
+}
+
+const getTypeLabel = (connection: WarehouseConnection): string | null => {
+  if (isFlagsmithDatabaseConnection(connection)) {
+    return 'Flagsmith database (PostgreSQL)'
+  }
+  if (connection.warehouse_type === 'flagsmith') return null
+  return TYPE_LABEL[connection.warehouse_type] ?? connection.warehouse_type
 }
 
 const WarehouseConnectionCard: FC<WarehouseConnectionCardProps> = ({
@@ -51,20 +84,13 @@ const WarehouseConnectionCard: FC<WarehouseConnectionCardProps> = ({
   onSendTestEvent,
   onTestConnection,
 }) => {
-  const typeLabel =
-    connection.warehouse_type !== 'flagsmith'
-      ? TYPE_LABEL[connection.warehouse_type] ?? connection.warehouse_type
-      : null
+  const typeLabel = getTypeLabel(connection)
 
-  const isFlagsmith = connection.warehouse_type === 'flagsmith'
-  const isPending = connection.status === 'pending_connection'
   const isConnected = connection.status === 'connected'
-  // ClickHouse connections are born connected, so the first-event nudge stays
-  // until events actually arrive in the customer's warehouse.
-  const showSendFirstEvent = isFlagsmith
-    ? !isPending && !isConnected
-    : connection.warehouse_type === 'clickhouse' &&
-      !connection.total_events_received
+  const showSendFirstEvent = shouldShowSendFirstEvent(
+    connection,
+    !!Utils.isSaas(),
+  )
 
   const handleDelete = () => {
     openConfirm({
@@ -82,11 +108,16 @@ const WarehouseConnectionCard: FC<WarehouseConnectionCardProps> = ({
             <span className='font-weight-medium'>{connection.name}</span>
             <Tooltip
               title={
-                <ColorSwatch
-                  color={STATUS_COLOUR[connection.status]}
-                  size='sm'
-                  shape='circle'
-                />
+                <span
+                  className='d-inline-flex'
+                  data-test={`warehouse-connection-status-${connection.status}`}
+                >
+                  <ColorSwatch
+                    color={STATUS_COLOUR[connection.status]}
+                    size='sm'
+                    shape='circle'
+                  />
+                </span>
               }
               place='top'
             >
@@ -113,29 +144,31 @@ const WarehouseConnectionCard: FC<WarehouseConnectionCardProps> = ({
         </div>
         <div className='d-flex flex-row align-items-center gap-2'>
           {onEdit && (
-            <Button
+            <IconButton
+              variant='secondary'
+              size='small'
+              aria-label='Edit connection'
               id='warehouse-connection-edit'
-              size='xSmall'
-              className='btn btn-with-icon'
               onClick={onEdit}
             >
-              <Icon name='edit' width={16} fill='#656D7B' />
-            </Button>
+              <Icon width={16} name='edit' />
+            </IconButton>
           )}
-          <Button
+          <IconButton
+            variant='secondary'
+            size='small'
+            aria-label='Delete connection'
             id='warehouse-connection-delete'
-            size='xSmall'
-            className='btn btn-with-icon'
             onClick={handleDelete}
           >
-            <Icon name='trash-2' width={16} fill='#656D7B' />
-          </Button>
+            <Icon width={16} name='trash-2' />
+          </IconButton>
         </div>
       </div>
       <hr className='my-4' />
       <WarehouseStats
         errored={connection.status === 'errored'}
-        lastEventReceived='-'
+        lastEventReceivedAt={connection.last_event_received_at}
         loading={isLoadingStats}
         totalEventsReceived={connection.total_events_received}
         uniqueEventsCount={connection.unique_events_count}
@@ -150,19 +183,60 @@ const WarehouseConnectionCard: FC<WarehouseConnectionCardProps> = ({
           </span>
         </div>
       )}
-      <WarehouseEventCodeHelp />
+      <WarehouseEventCodeHelp
+        isFlagsmithDatabase={isFlagsmithDatabaseConnection(connection)}
+      />
       {connection.warehouse_type === 'clickhouse' && (
         <div className='mt-3'>
           <WarehouseSetupSqlHelp
-            database={
+            label={CLICKHOUSE_SETUP_SQL_LABEL}
+            sql={getClickHouseSetupSql(
               (connection.config &&
                 'database' in connection.config &&
                 connection.config.database) ||
-              CLICKHOUSE_DEFAULTS.database
-            }
+                CLICKHOUSE_DEFAULTS.database,
+            )}
           />
         </div>
       )}
+      {connection.warehouse_type === 'databricks' &&
+        'catalog' in connection.config && (
+          <div className='mt-3'>
+            <WarehouseSetupSqlHelp
+              label={DATABRICKS_SETUP_SQL_LABEL}
+              sql={getDatabricksSetupSql({
+                catalog: connection.config.catalog,
+                schema: connection.config.schema,
+              })}
+            />
+          </div>
+        )}
+      {connection.warehouse_type === 'postgres' &&
+        !isFlagsmithDatabaseConnection(connection) && (
+          <div className='mt-3'>
+            <WarehouseSetupSqlHelp
+              label={POSTGRES_SETUP_SQL_LABEL}
+              sql={getPostgresSetupSql(
+                (connection.config as PostgresConfig).schema,
+              )}
+            />
+          </div>
+        )}
+      {connection.warehouse_type === 'snowflake' &&
+        'account_identifier' in connection.config && (
+          <div className='mt-3'>
+            <WarehouseSetupSqlHelp
+              label={SNOWFLAKE_SETUP_SQL_LABEL}
+              sql={getSnowflakeSetupSql({
+                database: connection.config.database,
+                role: connection.config.role,
+                schema: connection.config.schema,
+                user: connection.config.user,
+                warehouse: connection.config.warehouse,
+              })}
+            />
+          </div>
+        )}
       <div className='d-flex justify-content-end mt-3'>
         {onTestConnection && !isConnected && (
           <Button

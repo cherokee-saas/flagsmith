@@ -1,5 +1,9 @@
-import { Page, expect } from '@playwright/test';
+import { Locator, Page, expect } from '@playwright/test';
+
+// A CSS/data-test string, or a Locator built from role and accessible name.
+type SelectorOrLocator = string | Locator;
 import { LONG_TIMEOUT, SHORT_TIMEOUT, byId, log, logUsingLastSection, getFlagsmith } from './utils.playwright';
+import { readSession } from '../sessions';
 
 // Re-export for backwards compatibility
 export { LONG_TIMEOUT, SHORT_TIMEOUT, byId, log, logUsingLastSection, getFlagsmith };
@@ -14,17 +18,61 @@ export type Rule = {
   ors?: Rule[];
 };
 
+const SEGMENT_OPERATOR_LABELS: Record<string, string> = {
+  EQUAL: 'Exactly Matches (=)',
+  NOT_EQUAL: 'Does not match (!=)',
+  PERCENTAGE_SPLIT: '% Split',
+  GREATER_THAN: '>',
+  GREATER_THAN_INCLUSIVE: '>=',
+  LESS_THAN: '<',
+  LESS_THAN_INCLUSIVE: '<=',
+  'GREATER_THAN:semver': 'SemVer >',
+  'GREATER_THAN_INCLUSIVE:semver': 'SemVer >=',
+  'LESS_THAN:semver': 'SemVer <',
+  'LESS_THAN_INCLUSIVE:semver': 'SemVer <=',
+  MODULO: 'Modulo',
+  CONTAINS: 'Contains',
+  NOT_CONTAINS: 'Does not contain',
+  REGEX: 'Matches regex',
+  IS_SET: 'Is set',
+  IS_NOT_SET: 'Is not set',
+  IN: 'In',
+};
+
 // Page-based helper functions
 export class E2EHelpers {
   constructor(private page: Page) {}
+
+  // The value editors are selected by role and accessible name rather than a
+  // data-test. The label reads "Control Value" once the feature has variations,
+  // hence the alternation; the weight chip is a labelAfter sibling, so it stays
+  // out of the accessible name.
+  featureValueField(): Locator {
+    return this.page
+      .locator('#create-feature-modal')
+      .getByRole('textbox', { name: /^(Value|Control Value)$/ });
+  }
+
+  variationValueField(index: number): Locator {
+    return this.page.getByRole('textbox', { name: 'Variation Value' }).nth(index);
+  }
+
+  // The override's own label is "Value", or "Segment Control Value" once the
+  // feature has variations. Anchored, because getByRole matches the name as a
+  // substring and the row also holds read-only "Variation Value" editors.
+  segmentOverrideValueField(index: number): Locator {
+    return this.page
+      .locator(byId(`segment-override-${index}`))
+      .getByRole('textbox', { name: /^(Value|Segment Control Value)$/ });
+  }
 
   async isElementExists(selector: string): Promise<boolean> {
     return await this.page.locator(byId(selector)).count() > 0;
   }
 
-  async setText(selector: string, text: string) {
+  async setText(selector: SelectorOrLocator, text: string) {
     logUsingLastSection(`Set text ${selector} : ${text}`);
-    const element = this.page.locator(selector).first();
+    const element = typeof selector === 'string' ? this.page.locator(selector).first() : selector;
     await element.waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
     await element.clear();
     if (text) {
@@ -32,9 +80,10 @@ export class E2EHelpers {
     }
   }
 
-  async waitForElementVisible(selector: string, timeout: number = LONG_TIMEOUT) {
+  async waitForElementVisible(selector: SelectorOrLocator, timeout: number = LONG_TIMEOUT) {
     logUsingLastSection(`Waiting element visible ${selector}`);
-    await this.page.locator(selector).first().waitFor({
+    const element = typeof selector === 'string' ? this.page.locator(selector).first() : selector;
+    await element.waitFor({
       state: 'visible',
       timeout
     });
@@ -52,7 +101,7 @@ export class E2EHelpers {
       await element.waitFor({ state: 'visible', timeout: SHORT_TIMEOUT });
       return;
     } catch {
-      const overflowButton = this.page.locator(byId('overflow-nav-button')).first();
+      const overflowButton = this.page.getByRole('button', { name: /^More (project|organisation|environment) pages$/ }).filter({ visible: true }).first();
       if (await overflowButton.isVisible()) {
         await overflowButton.click();
       }
@@ -159,15 +208,30 @@ export class E2EHelpers {
     const projectLink = this.page.locator('a').filter({ has: this.page.locator(`text="${projectName}"`) }).first();
     await projectLink.waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
     await projectLink.click();
-    // Wait for project page to load - could be features page or create environment page
-    await this.page.waitForURL(/\/project\/\d+/, { timeout: LONG_TIMEOUT });
+    // Cards go to /project/:id, which redirects to an environment page
+    await this.page.waitForURL(/\/project\/\d+\/environment\//, { timeout: LONG_TIMEOUT });
     await this.waitForPageFullyLoaded();
   }
 
+  // Reuses the session saved in global setup when there is one, so most
+  // logins skip the form. Login itself is covered by login-test.
   async login(
     email: string = process.env.E2E_USER || '',
     password: string = process.env.E2E_PASS || '',
   ) {
+    const session = readSession(email, password);
+    if (!session) {
+      await this.loginWithForm(email, password);
+      return;
+    }
+    const context = this.page.context();
+    await context.clearCookies();
+    await context.addCookies(session.cookies);
+    await this.page.goto('/login', { waitUntil: 'domcontentloaded' });
+    await this.waitForLoggedIn();
+  }
+
+  async loginWithForm(email: string, password: string) {
     for (let i = 0; i < 3; i++) {
       if (this.page.url().includes('/login')) break;
       try {
@@ -182,6 +246,10 @@ export class E2EHelpers {
     await this.setText('[name="email"]', email);
     await this.setText('[name="password"]', password);
     await this.click('#login-btn');
+    await this.waitForLoggedIn();
+  }
+
+  private async waitForLoggedIn() {
     // Wait for navigation to complete - either to an organization or create page
     await this.page.waitForURL((url) => {
       return url.pathname.includes('/organisation/') || url.pathname.includes('/create');
@@ -269,7 +337,7 @@ export class E2EHelpers {
     await featureRow.waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
     await featureRow.dispatchEvent('click');
     await this.waitForElementVisible('#create-feature-modal');
-    await this.waitForElementVisible(byId('featureValue'));
+    await this.waitForElementVisible(this.featureValueField());
   }
 
   // Create a feature
@@ -296,7 +364,7 @@ export class E2EHelpers {
     await this.gotoFeatures();
     await this.click('#show-create-feature-btn');
     await this.setText(byId('featureID'), name);
-    await this.setText(byId('featureValue'), `${value}`);
+    await this.setText(this.featureValueField(), `${value}`);
     await this.setText(byId('featureDesc'), description);
     if (!defaultOff) {
       await this.click(byId('toggle-feature-button'));
@@ -305,7 +373,7 @@ export class E2EHelpers {
       const v = mvs[i];
       await this.click(byId('add-variation'));
       await this.page.waitForTimeout(200);
-      await this.setText(byId(`featureVariationValue${i}`), v.value);
+      await this.setText(this.variationValueField(i), v.value);
       await this.setText(byId(`featureVariationWeight${v.value}`), `${v.weight}`);
       await this.page.waitForTimeout(100);
     }
@@ -392,7 +460,7 @@ export class E2EHelpers {
   // Clone a segment
   async cloneSegment(name: string, clonedName: string) {
     const segmentRow = this.page.locator('.list-item').filter({ hasText: name }).first();
-    const actionButton = segmentRow.locator('[data-test^="segment-action-"]');
+    const actionButton = segmentRow.getByRole('button', { exact: true, name: `More actions for ${name}` });
     await actionButton.click();
     const cloneButton = segmentRow.locator('[data-test^="segment-clone-"]');
     await cloneButton.click();
@@ -404,7 +472,7 @@ export class E2EHelpers {
   // Delete a segment
   async deleteSegment(name: string) {
     const segmentRow = this.page.locator('.list-item').filter({ hasText: name }).first();
-    const actionButton = segmentRow.locator('[data-test^="segment-action-"]');
+    const actionButton = segmentRow.getByRole('button', { exact: true, name: `More actions for ${name}` });
     await actionButton.click();
     const removeButton = segmentRow.locator('[data-test^="segment-remove-"]');
     await removeButton.click();
@@ -521,10 +589,23 @@ export class E2EHelpers {
 
   // Set segment rule
   async setSegmentRule(ruleIndex: number, orIndex: number, name: string, operator: string, value: string | number | boolean) {
-    await this.setText(byId(`rule-${ruleIndex}-property-${orIndex}`), name);
+    const ruleRow = this.page
+      .locator('.panel-rule-wrapper')
+      .nth(ruleIndex)
+      .locator('.rule__row')
+      .nth(orIndex);
+    const propertySelect = ruleRow.getByRole('combobox', { name: 'Trait / Context value' });
+    await propertySelect.click();
+    await propertySelect.fill(name);
+    await this.page.getByRole('option', { name, exact: true }).click();
     if (operator) {
-      await this.setText(byId(`rule-${ruleIndex}-operator-${orIndex}`), operator);
-      await this.page.waitForTimeout(200);
+      await ruleRow.getByRole('combobox', { name: 'Operator' }).click();
+      await this.page
+        .getByRole('option', {
+          name: SEGMENT_OPERATOR_LABELS[operator] || operator,
+          exact: true,
+        })
+        .click();
     }
     await this.waitForElementVisible(byId(`rule-${ruleIndex}-value-${orIndex}`));
     await this.setText(byId(`rule-${ruleIndex}-value-${orIndex}`), `${value}`);
@@ -561,14 +642,14 @@ export class E2EHelpers {
         const rule = rules[x];
         if (x > 0) {
           await this.click(byId('add-rule'));
-          await this.waitForElementVisible(byId(`rule-${x}-property-0`));
+          await this.waitForSegmentRule(x, 0);
         }
         await this.setSegmentRule(x, 0, rule.name, rule.operator, rule.value);
         if (rule.ors) {
           for (let orIndex = 0; orIndex < rule.ors.length; orIndex++) {
             const or = rule.ors[orIndex];
             await this.click(byId(`rule-${x}-or`));
-            await this.waitForElementVisible(byId(`rule-${x}-property-${orIndex + 1}`));
+            await this.waitForSegmentRule(x, orIndex + 1);
             await this.setSegmentRule(x, orIndex + 1, or.name, or.operator, or.value);
           }
         }
@@ -580,15 +661,26 @@ export class E2EHelpers {
     await element.waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
   }
 
+  private async waitForSegmentRule(ruleIndex: number, orIndex: number) {
+    await this.page
+      .locator('.panel-rule-wrapper')
+      .nth(ruleIndex)
+      .locator('.rule__row')
+      .nth(orIndex)
+      .getByRole('combobox', { name: 'Trait / Context value' })
+      .waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
+  }
+
   // Open segment override dropdown and select a segment
   private async openSegmentOverride(index: number, selectionIndex: number = 0) {
-    const dropdownSelector = byId(`select-segment-option-${selectionIndex}`);
-    const isDropdownVisible = await this.page.locator(dropdownSelector).isVisible().catch(() => false);
+    const dropdown = this.page.getByRole('combobox', { name: 'Segment' }).first();
+    const isDropdownVisible = await dropdown.isVisible().catch(() => false);
     if (!isDropdownVisible) {
-      await this.click(byId('segment_overrides'));
+      await this.openFeatureTab('Segment Overrides');
     }
-    await this.click(dropdownSelector);
-    await this.waitForElementVisible(byId(`segment-override-value-${index}`));
+    await dropdown.click();
+    await this.page.getByRole('option').nth(selectionIndex).click();
+    await this.waitForElementVisible(this.segmentOverrideValueField(index));
   }
 
   // Add segment override for boolean flags
@@ -608,16 +700,31 @@ export class E2EHelpers {
     }
   }
 
+  // Add a remote config override for a segment picked by name, so other
+  // segments in a shared project can't shift the selection
+  async addSegmentOverrideConfigForSegment(segmentName: string, value: string) {
+    await this.openFeatureTab('Segment Overrides');
+    await this.page.getByRole('combobox', { name: 'Segment' }).first().click();
+    await this.page
+      .getByRole('option')
+      .filter({ hasText: segmentName })
+      .first()
+      .click();
+    await this.waitForElementVisible(this.segmentOverrideValueField(0));
+    await this.setText(this.segmentOverrideValueField(0), value);
+    await this.click(byId('segment-override-toggle-0'));
+  }
+
   // Add segment override for remote configs
   async addSegmentOverrideConfig(index: number, value: string | number | boolean, selectionIndex: number = 0) {
     await this.openSegmentOverride(index, selectionIndex);
-    await this.setText(byId(`segment-override-value-${index}`), `${value}`);
+    await this.setText(this.segmentOverrideValueField(index), `${value}`);
     await this.click(byId(`segment-override-toggle-${index}`));
   }
 
   // Set segment override index (for reordering)
   async setSegmentOverrideIndex(index: number, newIndex: number) {
-    await this.click(byId('segment_overrides'));
+    await this.openFeatureTab('Segment Overrides');
     await this.setText(byId(`sort-${index}`), `${newIndex}`);
   }
 
@@ -631,7 +738,7 @@ export class E2EHelpers {
     await featureRow.dispatchEvent('click');
     await this.waitForElementVisible(byId('update-feature-btn'));
     if (value !== '') {
-      await this.setText(byId('featureValue'), `${value}`);
+      await this.setText(this.featureValueField(), `${value}`);
     }
     if (mvs.length > 0) {
       await this.page.waitForTimeout(500);
@@ -694,7 +801,38 @@ export class E2EHelpers {
     await nameInput.click();
     await nameInput.fill(name);
     await this.click('#create-env-btn');
-    await this.waitForElementVisible(byId(`switch-environment-${name.toLowerCase()}-active`));
+    await this.waitForEnvironmentSelect();
+  }
+
+  private environmentSelect() {
+    return this.page.getByRole('combobox', { name: 'Environment' });
+  }
+
+  async waitForEnvironmentSelect() {
+    await this.environmentSelect().waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
+  }
+
+  async waitForSelectedEnvironment(name: string) {
+    await expect(this.environmentSelect().locator('xpath=../..')).toContainText(name, {
+      timeout: LONG_TIMEOUT,
+    });
+  }
+
+  async selectEnvironment(name: string) {
+    await this.environmentSelect().click();
+    await this.page.getByRole('option', { name, exact: true }).click();
+  }
+
+  // Create a project of the test's own, so environments it changes can't
+  // become the one other tests land on. Call it from the projects page,
+  // where login lands.
+  async createProject(name: string) {
+    log(`Create project ${name}`);
+    await this.click('.btn-project-create');
+    await this.waitForElementVisible(byId('projectName'));
+    await this.setText(byId('projectName'), name);
+    await this.click(byId('create-project-btn'));
+    await this.waitForElementVisible(byId('features-page'));
   }
 
   // Create organisation and project
@@ -755,15 +893,23 @@ export class E2EHelpers {
     throw new Error(`Try-it failed after ${maxRetries} attempts: ${key}.${field} never became ${expected}`);
   }
 
+  async openFeatureTab(name: string) {
+    const label = new RegExp(`^${name}`);
+    // A tab is a button; in the "More tabs" menu it is an option
+    const tab = this.page
+      .getByRole('button', { name: label })
+      .or(this.page.getByRole('menuitemradio', { name: label }))
+      .filter({ visible: true });
+    if (!(await tab.count())) {
+      await this.page.getByRole('button', { exact: true, name: 'More tabs' }).click();
+    }
+    await tab.first().click();
+  }
+
   // Go to feature versions
   async goToFeatureVersions(featureName: string) {
     await this.gotoFeature(featureName);
-    if (await this.isElementExists('change-history')) {
-      await this.click(byId('change-history'));
-    } else {
-      await this.click(byId('tabs-overflow-button'));
-      await this.click(byId('change-history'));
-    }
+    await this.openFeatureTab('History');
   }
 
   // Compare version
@@ -778,10 +924,9 @@ export class E2EHelpers {
   ) {
     await this.goToFeatureVersions(featureName);
     await this.click(byId(`history-item-${versionIndex}-compare`));
-    if (compareOption === 'LIVE') {
-      await this.click(byId(`history-item-${versionIndex}-compare-live`));
-    } else if (compareOption === 'PREVIOUS') {
-      await this.click(byId(`history-item-${versionIndex}-compare-previous`));
+    if (compareOption) {
+      const name = compareOption === 'LIVE' ? 'Live Version' : 'Previous Version';
+      await this.page.getByRole('button', { exact: true, name }).filter({ visible: true }).click();
     }
 
     // Wait for comparison modal to fully load data
@@ -790,15 +935,43 @@ export class E2EHelpers {
     // Use .first() to handle cases where multiple comparison modals might exist in DOM
     await expect(this.page.locator(byId('old-enabled')).first()).toHaveText(`${oldEnabled}`);
     await expect(this.page.locator(byId('new-enabled')).first()).toHaveText(`${newEnabled}`);
-    if (oldValue !== undefined) {
-      const expectedOldValue = oldValue === null ? '' : `${oldValue}`;
-      await expect(this.page.locator(byId('old-value')).first()).toHaveText(expectedOldValue);
-    }
-    if (newValue !== undefined) {
-      const expectedNewValue = newValue === null ? '' : `${newValue}`;
-      await expect(this.page.locator(byId('new-value')).first()).toHaveText(expectedNewValue);
+    if (oldValue !== undefined && newValue !== undefined) {
+      await this.assertDiffString(
+        // The value diff can sit in an inactive tab, e.g. when only variations changed.
+        this.page
+          .getByRole('group', { includeHidden: true, name: 'Value diff' })
+          .first(),
+        oldValue,
+        newValue,
+      );
     }
     await this.closeModal();
+  }
+
+  // Assert what a DiffString renders. Changed values are shown by
+  // react-diff-viewer as a removed (`-`) line and an added (`+`) line.
+  async assertDiffString(diff: Locator, oldValue: any, newValue: any) {
+    const toText = (value: any) => (value === null ? '' : `${value}`);
+    const oldText = toText(oldValue);
+    const newText = toText(newValue);
+
+    if (oldText === newText) {
+      await expect(diff).toHaveText(oldText === '' ? 'No Value.' : oldText);
+      return;
+    }
+
+    const removedLines = diff.locator('tr:has(td pre:text-is("-")) td:last-child');
+    const addedLines = diff.locator('tr:has(td pre:text-is("+")) td:last-child');
+    if (oldText === '') {
+      await expect(removedLines).toHaveCount(0);
+    } else {
+      await expect(removedLines).toHaveText([oldText]);
+    }
+    if (newText === '') {
+      await expect(addedLines).toHaveCount(0);
+    } else {
+      await expect(addedLines).toHaveText([newText]);
+    }
   }
 
   // Assert number of versions
@@ -847,13 +1020,13 @@ export class E2EHelpers {
    * 3. If the dropdown doesn't appear, retrying the click (up to maxRetries times)
    */
   async clickFeatureAction(featureName: string, maxRetries: number = 3): Promise<void> {
-    const index = await this.getFeatureIndexByName(featureName);
-    const actionButtonSelector = byId(`feature-action-${index}`);
+    const actionButton = this.page.getByRole('button', { exact: true, name: `More actions for ${featureName}` });
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       logUsingLastSection(`Clicking feature action button (attempt ${attempt}/${maxRetries})`);
 
-      await this.click(actionButtonSelector);
+      await actionButton.scrollIntoViewIfNeeded();
+      await actionButton.click();
 
       try {
         // Use a shorter timeout for the dropdown check since we'll retry if it fails
@@ -927,7 +1100,8 @@ export class E2EHelpers {
     const level = permissionsMap[permission] || entityLevel;
     await this.click(byId(`${level}-permissions-tab`));
     if (parentName) {
-      await this.clickByText(parentName, 'a');
+      await this.page.getByRole('dialog').getByRole('combobox', { name: 'Project' }).click();
+      await this.page.getByRole('option', { name: parentName, exact: true }).click();
     }
     if (entityName) {
       await this.click(byId(`permissions-${entityName.toLowerCase()}`));
@@ -1099,12 +1273,24 @@ export class E2EHelpers {
   }
 
   // Create a change request from feature modal
-  async createChangeRequest(title: string, description: string) {
+  async createChangeRequest(
+    title: string,
+    description: string,
+    {
+      openWith = '#update-feature-btn',
+      scheduleFor,
+    }: {
+      // The tab's save button, e.g. '#update-feature-segments-btn'
+      openWith?: string;
+      // A date in the picker's format, e.g. 'January 1, 2099 12:00 PM'
+      scheduleFor?: string;
+    } = {},
+  ) {
     log(`Create change request: ${title}`);
 
     // Click the update/create change request button
     // When four-eyes is enabled, this button says "Create Change Request"
-    await this.click('#update-feature-btn');
+    await this.click(openWith);
     await this.page.waitForTimeout(1000);
 
     // Fill in title using placeholder
@@ -1116,17 +1302,26 @@ export class E2EHelpers {
     const descField = this.page.locator('textarea[placeholder="Add an optional description..."]');
     await descField.fill(description);
 
-    // The date picker needs to be set - click on it to trigger current date/time
-    // Find the date input and click it
-    const dateInput = this.page.locator('.react-datepicker__input-container input').first();
-    await dateInput.click();
-    await this.page.waitForTimeout(300);
+    if (scheduleFor) {
+      const scheduleField = this.page.getByLabel('Schedule Change');
+      await scheduleField.fill(scheduleFor);
+      await scheduleField.press('Enter');
+      await this.page
+        .getByText('This change will be scheduled to go live at')
+        .waitFor({ state: 'visible' });
+    } else {
+      // The date picker needs to be set - click on it to trigger current date/time
+      // Find the date input and click it
+      const dateInput = this.page.locator('.react-datepicker__input-container input').first();
+      await dateInput.click();
+      await this.page.waitForTimeout(300);
 
-    // Click "Now" or today's date to set it
-    // The datepicker should appear - click on today
-    const todayButton = this.page.locator('.react-datepicker__today-button, .react-datepicker__day--today').first();
-    await todayButton.click();
-    await this.page.waitForTimeout(500);
+      // Click "Now" or today's date to set it
+      // The datepicker should appear - click on today
+      const todayButton = this.page.locator('.react-datepicker__today-button, .react-datepicker__day--today').first();
+      await todayButton.click();
+      await this.page.waitForTimeout(500);
+    }
 
     // Click create/save button - look for enabled button
     const saveButton = this.page.locator('button').filter({ hasText: /Save|Create/ }).filter({ hasNotText: 'Cancel' }).last();
@@ -1138,6 +1333,40 @@ export class E2EHelpers {
     await saveButton.click();
 
     await this.waitForToast();
+  }
+
+  // Save an open change request's edits from its feature modal
+  async updateChangeRequest() {
+    log('Update change request');
+    await this.click('#update-feature-btn');
+    const updateButton = this.page.getByRole('button', { name: 'Update', exact: true });
+    await updateButton.waitFor({ state: 'visible' });
+    await this.waitForToastsToClear();
+    await updateButton.click();
+    // Checked before it clears, as waitForToast waits for it to go
+    await expect(
+      this.page.locator('.toast-message').filter({ hasText: /Updated Change Request #\d+/ }),
+    ).toBeVisible({ timeout: LONG_TIMEOUT });
+    await this.waitForToastsToClear();
+  }
+
+  // Open the feature modal for an unapproved change request, from its page
+  async editChangeRequest() {
+    log('Edit change request');
+    await this.page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await this.waitForElementVisible('#create-feature-modal');
+  }
+
+  // Enable feature versioning for the current environment
+  async enableFeatureVersioning() {
+    log('Enable feature versioning');
+    await this.click('#env-settings-link');
+    await this.click(byId('enable-versioning'));
+    await this.click('#confirm-btn-yes');
+    // Feature versioning is enabled asynchronously on the backend
+    await this.waitForElementVisible(byId('feature-versioning-enabled'));
+    await this.waitForElementVisible('.toast-message');
+    await this.waitForToastsToClear();
   }
 
   // Open a change request from the list

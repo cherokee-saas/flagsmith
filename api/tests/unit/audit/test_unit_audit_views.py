@@ -5,13 +5,17 @@ import pytest
 from django.db.models import Model
 from django.urls import reverse
 from django.utils import timezone
+from mypy_boto3_dynamodb.service_resource import Table
+from pytest_django.fixtures import SettingsWrapper
 from pytest_mock import MockerFixture
+from pytest_structlog import StructuredLogCapture
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from audit.constants import ENVIRONMENT_FEATURE_VERSION_PUBLISHED_MESSAGE
 from audit.models import AuditLog
 from audit.related_object_type import RelatedObjectType
+from audit.views import AllAuditLogViewSet
 from environments.models import Environment
 from features.models import Feature
 from features.versioning.models import EnvironmentFeatureVersion
@@ -78,6 +82,62 @@ def test_list_audit_log__filter_by_log_text__returns_matching_logs(
     assert response.json()["results"][1]["log"] == flag_state_updated_log
 
 
+def test_list_audit_log__search_shorter_than_3_characters__returns_400(
+    admin_client: APIClient, project: Project
+) -> None:
+    # Given
+    url = reverse("api-v1:audit-list")
+
+    # When
+    response = admin_client.get(url, {"project": project.id, "search": "ab"})  # type: ignore[arg-type]
+
+    # Then
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json() == {
+        "search": ["Ensure this field has at least 3 characters."]
+    }
+
+
+def test_list_audit_log__search_exceeds_statement_timeout__returns_503(
+    admin_client: APIClient,
+    admin_user: FFAdminUser,
+    project: Project,
+    mocker: MockerFixture,
+    log: StructuredLogCapture,
+) -> None:
+    # Given
+    mocker.patch("audit.views.SEARCH_STATEMENT_TIMEOUT_MS", 1)
+    AuditLog.objects.create(project=project, log="Flag state updated")
+    mocker.patch.object(
+        AllAuditLogViewSet,
+        "_apply_visibility_limits",
+        side_effect=lambda queryset: queryset.extra(where=["pg_sleep(0.1)::text = ''"]),
+    )
+
+    url = reverse("api-v1:audit-list")
+
+    # When
+    response = admin_client.get(url, {"project": project.id, "search": "flag state"})  # type: ignore[arg-type]
+
+    # Then
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.json() == {
+        "code": "statement_timeout",
+        "message": "The request took too long to complete.",
+    }
+    assert log.events == [
+        {
+            "level": "warning",
+            "event": "search.timed_out",
+            "organisation__id": None,
+            "project__id": str(project.id),
+            "user__id": str(admin_user.uuid),
+            "http__request__method": "GET",
+            "http__route": "/api/v1/audit/",
+        }
+    ]
+
+
 def test_list_audit_log__filter_by_project__returns_matching_logs(
     admin_client: APIClient,
     project: Project,
@@ -104,11 +164,13 @@ def test_list_audit_log__filter_by_project__returns_matching_logs(
     assert response.json()["results"][1]["project"]["id"] == project.id
 
 
+@pytest.mark.parametrize("is_system_event", [True, False])
 def test_list_audit_log__filter_by_is_system_event__returns_matching_logs(
     admin_client: APIClient,
     project: Project,
     environment: Environment,
     organisation: Organisation,
+    is_system_event: bool,
 ) -> None:
     # Given
     AuditLog.objects.create(project=project, is_system_event=True)
@@ -116,15 +178,13 @@ def test_list_audit_log__filter_by_is_system_event__returns_matching_logs(
         project=project, environment=environment, is_system_event=False
     )
 
-    url = reverse("api-v1:audit-list")
-
     # When
-    response = admin_client.get(url, {"is_system_event": True})
+    response = admin_client.get("/api/v1/audit/", {"is_system_event": is_system_event})
 
     # Then
     assert response.json()["count"] == 1
     assert response.status_code == status.HTTP_200_OK
-    assert response.json()["results"][0]["is_system_event"] is True
+    assert response.json()["results"][0]["is_system_event"] is is_system_event
 
 
 def test_list_audit_log__regular_user__returns_empty(
@@ -271,3 +331,37 @@ def test_list_audit_log_for_organisation__non_enterprise__limits_logs_returned(
     response_json = response.json()
     assert response_json["count"] == 1
     assert response_json["results"][0]["log"] == "Something that happened today"
+
+
+def test_list_audit_log_for_organisation__multiple_projects__fetches_migration_status_once_per_project(
+    admin_client: APIClient,
+    organisation: Organisation,
+    project: Project,
+    settings: SettingsWrapper,
+    mocker: MockerFixture,
+    flagsmith_project_metadata_table: Table,
+) -> None:
+    # Given
+    other_project = Project.objects.create(name="Other", organisation=organisation)
+    settings.PROJECT_METADATA_TABLE_NAME_DYNAMO = flagsmith_project_metadata_table.name
+    mocker.patch(
+        "environments.dynamodb.types.project_metadata_table",
+        flagsmith_project_metadata_table,
+    )
+
+    for _ in range(3):
+        AuditLog.objects.create(project=project)
+        AuditLog.objects.create(project=other_project)
+
+    dynamodb_calls: list[str] = []
+    flagsmith_project_metadata_table.meta.client.meta.events.register(
+        "before-call.dynamodb",
+        lambda model, **kwargs: dynamodb_calls.append(model.name),
+    )
+
+    # When
+    response = admin_client.get(f"/api/v1/organisations/{organisation.id}/audit/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert len(dynamodb_calls) == 2

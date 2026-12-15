@@ -26,6 +26,8 @@ import {
   StageActionBody,
   ChangeRequest,
   ExpectedDirection,
+  ExperimentAudienceMatch,
+  ExperimentRolloutDecision,
   ExperimentStatus,
   MetricAggregation,
   MetricDirection,
@@ -37,6 +39,8 @@ import {
   TrustRelationshipClaimRule,
 } from './responses'
 import { UtmsType } from './utms'
+
+export type ChangeRequestAction = 'approve' | 'commit'
 
 export type UpdateProjectBody = {
   name: string
@@ -62,6 +66,18 @@ export type UpdateFeatureStateBody = {
   feature_state_value?: FeatureStateValue
   multivariate_feature_state_values?: MultivariateOption[] | null
 }
+
+// The API refuses organisation level together with a project or environments.
+export type OrganisationAuditLogScopeQuery =
+  | { is_organisation_level: true; project?: never; environments?: never }
+  | {
+      is_organisation_level?: false
+      project?: number
+      environments?: number[]
+    }
+export type OrganisationAuditLogQuery = {
+  search?: string
+} & OrganisationAuditLogScopeQuery
 
 export type PagedRequest<T> = T & {
   page?: number
@@ -123,6 +139,7 @@ export type RegisterRequest = {
   organisation_name?: string
   marketing_consent_given?: boolean
   utm_data?: UtmsType
+  signup_anonymous_id?: string
 }
 export enum SortOrder {
   ASC = 'ASC',
@@ -153,6 +170,38 @@ export interface PipelineStageRequest {
 }
 
 type WarehouseConfigValue = string | number | boolean
+type WarehouseCredentials =
+  | { password: string }
+  | { client_id: string; client_secret: string }
+  | { private_key: string }
+
+// Omitting `audience` leaves the stored audience untouched; an empty
+// `segment_ids` clears it back to every identity in the environment.
+export type ExperimentAudienceBody = {
+  match: ExperimentAudienceMatch
+  segment_ids: number[]
+}
+
+export type ExperimentRolloutBody = {
+  enabled: boolean
+  rollout_percentage: number
+  feature_state_value: {
+    type: 'integer' | 'string' | 'boolean'
+    value: string
+  }
+  multivariate_feature_state_values: {
+    multivariate_feature_option: number
+    percentage_allocation: number
+  }[]
+  audience?: ExperimentAudienceBody
+}
+
+export type CompleteExperimentBody = {
+  rollout_decision: ExperimentRolloutDecision
+  rollout_variant?: number
+}
+
+export type UsageGroupBy = 'project' | 'environment'
 
 export type Req = {
   getFeatureCodeReferences: {
@@ -228,6 +277,10 @@ export type Req = {
     project: number
     environments?: number
   }>
+  getOrganisationAuditLogs: PagedRequest<
+    { organisationId: number } & OrganisationAuditLogQuery
+  >
+  getOrganisationAuditLogItem: { organisationId: number; id: number }
   getOrganisations: {}
   getOrganisation: { id: number }
   updateOrganisation: { id: number; body: UpdateOrganisationBody }
@@ -245,10 +298,14 @@ export type Req = {
   getEnvironments: {
     projectId: number
   }
+  getAllEnvironments: {
+    projectId: number
+  }
   getOrganisationUsage: {
     organisationId: number
     projectId?: number
     environmentId?: string
+    group_by?: UsageGroupBy
     billing_period?:
       | 'current_billing_period'
       | 'previous_billing_period'
@@ -327,6 +384,8 @@ export type Req = {
     delete_orphan_organisations: boolean
   }
   updateUserEmail: { current_password: string; new_email: string }
+  activateAccount: { uid: string; token: string }
+  resendActivationEmail: { email: string }
   createGroupAdmin: {
     group: number
     user: number
@@ -666,7 +725,18 @@ export type Req = {
     live_from_after?: string
     committed?: boolean
   }>
+  getScheduledChangeRequests: PagedRequest<{
+    environmentId: string
+  }>
   updateChangeRequest: ChangeRequest
+  getChangeRequest: { id: string }
+  getEnvironmentFeatureState: { environmentId: string; feature: number }
+  actionChangeRequest: { id: string; actionType: ChangeRequestAction }
+  updateChangeRequestAssignees: {
+    id: string
+    approvals: ChangeRequest['approvals']
+    group_assignments: ChangeRequest['group_assignments']
+  }
   getGroupSummaries: {
     orgId: number
   }
@@ -845,6 +915,35 @@ export type Req = {
     environmentKey: string
   }
   getFeatureSegment: { id: number }
+  getFeatureDependencies: {
+    environmentId: string
+    featureId: number
+    // Lists them as if this change request were live.
+    changeRequestId?: number
+  }
+  getFeatureDependents: { environmentId: string; featureId: number }
+  createFeatureDependency: {
+    environmentId: string
+    featureId: number
+    prerequisiteFeatureId: number
+    // Stages the change in this change request instead of publishing it.
+    changeRequestId?: number
+  }
+  deleteFeatureDependency: {
+    environmentId: string
+    featureId: number
+    prerequisiteFeatureId: number
+    changeRequestId?: number
+  }
+  createEnvironmentChangeRequest: {
+    environmentId: string
+    featureId: number
+    title: string
+    description: string
+    live_from?: string
+    approvals: Approval[]
+  }
+  deleteChangeRequest: { id: number }
   getSamlConfiguration: { name: string }
   getSamlConfigurations: { organisation_id: number }
   getSamlConfigurationMetadata: { name: string }
@@ -952,6 +1051,8 @@ export type Req = {
   }
   getBuildVersion: {}
   createOnboardingSupportOptIn: {}
+  // The backend reads the user from the session; the id keys the cache per user.
+  getHubspotChatToken: { userId: number }
   getEnvironmentMetrics: { id: number }
   getEnvironmentOnboardingStatus: { environmentKey: string }
   getUserEnvironmentPermissions: {
@@ -1112,7 +1213,7 @@ export type Req = {
     warehouse_type: string
     name?: string
     config?: Record<string, WarehouseConfigValue>
-    credentials?: { password: string }
+    credentials?: WarehouseCredentials
   }
   deleteWarehouseConnection: { environmentId: string; id: number }
   testWarehouseConnection: { environmentId: string; id: number }
@@ -1121,14 +1222,14 @@ export type Req = {
     warehouse_type: string
     name?: string
     config?: Record<string, WarehouseConfigValue>
-    credentials?: { password: string }
+    credentials?: WarehouseCredentials
   }
   updateWarehouseConnection: {
     environmentId: string
     id: number
     name?: string
     config?: Record<string, WarehouseConfigValue>
-    credentials?: { password: string }
+    credentials?: WarehouseCredentials
   }
   getExperiments: PagedRequest<{
     environmentId: string
@@ -1141,21 +1242,15 @@ export type Req = {
       hypothesis: string
       feature: number
       metrics: { metric: number; expected_direction: ExpectedDirection }[]
-      experiment_rollout: {
-        enabled: boolean
-        rollout_percentage: number
-        feature_state_value: {
-          type: 'integer' | 'string' | 'boolean'
-          value: string
-        }
-        multivariate_feature_state_values: {
-          multivariate_feature_option: number
-          percentage_allocation: number
-        }[]
-      }
+      experiment_rollout: ExperimentRolloutBody
     }
   }
   experimentAction: { environmentId: string; experimentId: number }
+  completeExperiment: {
+    environmentId: string
+    experimentId: number
+    body: CompleteExperimentBody
+  }
   updateExperiment: {
     environmentId: string
     experimentId: number
@@ -1164,18 +1259,7 @@ export type Req = {
   updateExperimentRollout: {
     environmentId: string
     experimentId: number
-    body: {
-      enabled: boolean
-      rollout_percentage: number
-      feature_state_value: {
-        type: 'integer' | 'string' | 'boolean'
-        value: string
-      }
-      multivariate_feature_state_values: {
-        multivariate_feature_option: number
-        percentage_allocation: number
-      }[]
-    }
+    body: ExperimentRolloutBody
   }
   deleteExperiment: { environmentId: string; experimentId: number }
   getExperiment: { environmentId: string; experimentId: number }

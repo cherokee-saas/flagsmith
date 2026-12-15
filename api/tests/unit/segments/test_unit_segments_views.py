@@ -3,6 +3,7 @@ import random
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import timedelta
+from unittest.mock import MagicMock
 
 import freezegun
 import pytest
@@ -13,6 +14,7 @@ from common.projects.permissions import (
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ObjectDoesNotExist
 from django.urls import reverse
 from django.utils import timezone
 from flag_engine.segments.constants import EQUAL
@@ -23,7 +25,10 @@ from pytest_mock import MockerFixture
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from audit.constants import SEGMENT_DELETED_MESSAGE
+from audit.constants import (
+    SEGMENT_DELETED_MESSAGE,
+    SEGMENT_UPDATED_MESSAGE,
+)
 from audit.models import AuditLog
 from audit.related_object_type import RelatedObjectType
 from cohorts.models import Cohort
@@ -398,6 +403,43 @@ def test_create_segment__old_segment_versions_exist__ignores_old_versions_in_lim
     "client",
     [lazy_fixture("admin_master_api_key_client"), lazy_fixture("admin_client")],
 )
+def test_update_segment__rules_changed__creates_single_update_audit_log(
+    client: APIClient,
+    project: Project,
+    segment: Segment,
+) -> None:
+    # Given
+    url = f"/api/v1/projects/{project.id}/segments/{segment.id}/"
+    data = {
+        "name": segment.name,
+        "project": project.id,
+        "rules": [
+            {
+                "type": "ALL",
+                "rules": [],
+                "conditions": [
+                    {"property": "foo", "operator": EQUAL, "value": "bar"},
+                ],
+            }
+        ],
+    }
+
+    # When
+    response = client.put(url, data=json.dumps(data), content_type="application/json")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert list(
+        AuditLog.objects.filter(
+            related_object_type=RelatedObjectType.SEGMENT.name,
+        ).values_list("related_object_id", "log")
+    ) == [(segment.id, SEGMENT_UPDATED_MESSAGE % segment.name)]
+
+
+@pytest.mark.parametrize(
+    "client",
+    [lazy_fixture("admin_master_api_key_client"), lazy_fixture("admin_client")],
+)
 def test_update_segment__valid_data__creates_audit_log(
     client: APIClient,
     project: Project,
@@ -518,8 +560,8 @@ def test_list_segments__filter_by_edge_identity__returns_only_matching_segments(
     identity_uuid = identity_document["identity_uuid"]
     assert isinstance(identity_uuid, str)
 
-    edge_identity_dynamo_wrapper_mock.get_segment_ids.return_value = (
-        expected_segment_ids
+    edge_identity_dynamo_wrapper_mock.get_item_from_uuid.return_value = (
+        identity_document
     )
 
     base_url = reverse("api-v1:projects:project-segments-list", args=[project.id])
@@ -531,7 +573,32 @@ def test_list_segments__filter_by_edge_identity__returns_only_matching_segments(
     # Then
     assert response.json().get("count") == len(expected_segment_ids)
     assert response.json()["results"][0]["id"] == expected_segment_ids[0]
-    edge_identity_dynamo_wrapper_mock.get_segment_ids.assert_called_with(identity_uuid)
+    edge_identity_dynamo_wrapper_mock.get_item_from_uuid.assert_called_with(
+        identity_uuid
+    )
+
+
+def test_list_segments__filter_by_unknown_edge_identity__returns_no_segments(
+    project: Project,
+    environment: Environment,
+    identity_matching_segment: Segment,
+    edge_identity_dynamo_wrapper_mock: MagicMock,
+    admin_client: APIClient,
+) -> None:
+    # Given
+    edge_identity_dynamo_wrapper_mock.get_item_from_uuid.side_effect = (
+        ObjectDoesNotExist
+    )
+    base_url = f"/api/v1/projects/{project.id}/segments/"
+
+    # When
+    response = admin_client.get(
+        f"{base_url}?identity=8ce1e2f8-0a0f-4f5c-9f4c-2b4f6f4f4f4f"
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["count"] == 0
 
 
 @pytest.mark.parametrize(
@@ -681,8 +748,8 @@ def test_get_segment_by_uuid__existing_segment__returns_segment_data(  # type: i
 @pytest.mark.parametrize(
     "client, num_queries",
     [
-        (lazy_fixture("admin_master_api_key_client"), 14),
-        (lazy_fixture("admin_client"), 16),
+        (lazy_fixture("admin_master_api_key_client"), 15),
+        (lazy_fixture("admin_client"), 17),
     ],
 )
 def test_list_segments__without_rbac__expected_num_queries(
@@ -738,8 +805,8 @@ def test_list_segments__system_segment_exists__excludes_system_segment(
 @pytest.mark.parametrize(
     "client, num_queries",
     [
-        (lazy_fixture("admin_master_api_key_client"), 14),
-        (lazy_fixture("admin_client"), 17),
+        (lazy_fixture("admin_master_api_key_client"), 15),
+        (lazy_fixture("admin_client"), 18),
     ],
 )
 def test_list_segments__with_rbac__expected_num_queries(

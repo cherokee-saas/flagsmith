@@ -20,6 +20,10 @@ export interface GitHubPagedResponse<T> extends PagedResponse<T> {
 }
 export type FlagsmithValue = string | number | boolean | null
 
+// A value shown in a diff. JSON fields, e.g. segment `rules_data`, arrive as
+// arrays or objects.
+export type DiffValue = FlagsmithValue | unknown[] | Record<string, unknown>
+
 export type EnvironmentMetrics = {
   id: number
   name: string
@@ -160,6 +164,55 @@ export type SegmentRule = {
   conditions: SegmentCondition[]
   version_of: number | undefined
 }
+// One feature's dependency on another, as served by the dependencies API.
+// Mirrors `DependencyEdge` in api/features/dependencies/types.py.
+export type DependencyFeature = {
+  id: number
+  name: string
+}
+
+export type DependencyEdgeSegment = {
+  id: number
+  name: string
+  rules: SegmentRule[]
+  condition_json_path: string
+  // False for edges a user wrote by hand in a segment; those cannot be
+  // removed through the dependencies API.
+  is_system: boolean
+}
+
+// A link between two flags, not a flag: `feature` is the gated one and
+// `prerequisite` the one gating it, so which end a screen shows is up to it.
+export type DependencyEdge = {
+  feature: DependencyFeature
+  prerequisite: DependencyFeature
+  segment: DependencyEdgeSegment
+}
+
+export type StagedAction = 'add' | 'remove'
+
+export type StagedDependencyChange = {
+  action: StagedAction
+  prerequisite: DependencyFeature
+}
+
+export type DependencyConflictCode =
+  | 'circular_dependency'
+  | 'dependency_exists'
+  | 'feature_is_prerequisite'
+  | 'prerequisite_has_prerequisite'
+  | 'prerequisite_is_self'
+
+export type DependencyConflictDetail = {
+  code: DependencyConflictCode
+  message: string
+  environment: {
+    key: string
+    name: string
+  }
+  path: DependencyEdge[]
+}
+
 export type SegmentMembership = {
   environment: number
   count: number
@@ -197,7 +250,15 @@ export type Segment = {
   metadata: Metadata[] | []
   membership_counts?: SegmentMembership[]
   cohort?: SegmentCohort | null
+  managed_by?: SegmentManagedBy
 }
+// What creates and edits the segment, empty where users do.
+export type SegmentManagedBy =
+  | ''
+  | 'cohort'
+  | 'dependency'
+  | 'experiment'
+  | 'release_pipeline'
 export type ProjectChangeRequest = Omit<
   ChangeRequest,
   | 'environment_feature_versions'
@@ -427,10 +488,14 @@ export type User = {
   last_login: string
   uuid: string
   onboarding: Onboarding
+  // Only returned for the logged-in user. Blank or null for older accounts.
+  sign_up_type?: SignupType | '' | null
   // Set client-side at login, not returned by the API.
   isGettingStarted?: boolean
   // TODO: Use enum
   role: string
+  // Only returned when users are listed in the context of an organisation.
+  is_organisation_membership_active?: boolean
 }
 export type GroupUser = Omit<User, 'role'> & {
   group_admin: boolean
@@ -488,34 +553,70 @@ export type GroupPermission = Omit<UserPermission, 'user'> & {
   group: UserGroupSummary
 }
 
+// Mirrors api/audit/related_object_type.py (the enum names are stored).
+export type AuditLogRelatedObjectType =
+  | 'FEATURE'
+  | 'FEATURE_STATE'
+  | 'SEGMENT'
+  | 'ENVIRONMENT'
+  | 'CHANGE_REQUEST'
+  | 'EDGE_IDENTITY'
+  | 'IMPORT_REQUEST'
+  | 'EF_VERSION'
+  | 'FEATURE_HEALTH'
+  | 'RELEASE_PIPELINE'
+  | 'WAREHOUSE_CONNECTION'
+  | 'EXPERIMENT'
+  | 'METRIC'
+
+export type AuditLogChangeType = 'CREATE' | 'UPDATE' | 'DELETE' | 'UNKNOWN'
+
+// EnvironmentSerializerLight: everything but these, plus uuid.
+export type AuditLogEnvironment = Omit<
+  Environment,
+  'metadata' | 'show_disabled_flags' | 'description' | 'banner_colour'
+> & {
+  uuid: string
+  description: string | null
+  banner_colour: string | null
+}
+
 export type AuditLogItem = {
   id: number
   created_date: string
   log: string
-  author?: User
-  environment?: Environment
-  project: ProjectSummary
-  related_object_uuid?: number
-  related_feature_id?: number
-  related_object_type:
-    | 'FEATURE'
-    | 'FEATURE_STATE'
-    | 'ENVIRONMENT'
-    | 'CHANGE_REQUEST'
-    | 'SEGMENT'
-    | 'EF_VERSION'
-    | 'EDGE_IDENTITY'
+  // UserListSerializer's default fields.
+  author:
+    | (Pick<User, 'id' | 'email' | 'first_name' | 'last_name' | 'uuid'> & {
+        // Null for a user who has never logged in.
+        last_login: string | null
+      })
+    | null
+  organisation: { id: number; name: string } | null
+  environment: AuditLogEnvironment | null
+  // ProjectListSerializer.
+  project: ProjectSummary | null
+  related_object_id: number | null
+  related_object_uuid: string | null
+  related_object_type: AuditLogRelatedObjectType | null
   is_system_event: boolean
 }
 
 export type AuditLogDetail = AuditLogItem & {
   change_details: {
     field: string
-    old: FlagsmithValue
-    new: FlagsmithValue
+    old: DiffValue
+    new: DiffValue
   }[]
+  change_type: AuditLogChangeType
 }
 export type PaymentMethod = 'CHARGEBEE' | 'XERO' | 'AWS_MARKETPLACE'
+
+/** The monthly allowance window, null outside an active billing term. */
+export type CurrentBillingPeriod = {
+  starts_at: string
+  ends_at: string
+}
 
 export type Subscription = {
   id: number
@@ -530,6 +631,7 @@ export type Subscription = {
   payment_method: PaymentMethod | null
   notes: string | null
   has_active_billing_periods: boolean
+  current_billing_period: CurrentBillingPeriod | null
 }
 
 export type OnboardingVariant = 'control' | 'single_page'
@@ -548,6 +650,10 @@ export type Organisation = {
   role: string
   persist_trait_data: boolean
   block_access_to_admin: boolean
+  stop_serving_flags: boolean
+  api_limit_restriction_enabled: boolean
+  api_limit_grace_period_used: boolean
+  overage_billing_eligible: boolean
   restrict_project_create_to_admin: boolean
 }
 export type Identity = {
@@ -626,6 +732,8 @@ export type FeatureType = 'STANDARD' | 'MULTIVARIATE'
 
 export type ExperimentStatus = 'created' | 'running' | 'paused' | 'completed'
 
+export type ExperimentRolloutDecision = 'control' | 'variant' | 'disable'
+
 export type ExperimentStatusCounts = Record<ExperimentStatus, number>
 
 export type MetricAggregation = 'count' | 'sum' | 'mean' | 'occurrence'
@@ -675,6 +783,25 @@ export type Experiment = {
   started_at: string | null
   ended_at: string | null
   experiment_rollout?: ExperimentRollout
+  rollout_decision: ExperimentRolloutDecision | null
+  rollout_variant: number | null
+}
+
+export type ExperimentAudienceMatch = 'any' | 'all'
+
+// Provenance only: the rules are a frozen copy on the rollout segment, so a
+// source segment can be deleted while the experiment keeps evaluating it.
+export type ExperimentAudienceSegment = {
+  id: number
+  name: string
+  is_cohort: boolean
+  cohort_source_type: CohortSourceType | null
+  deleted: boolean
+}
+
+export type ExperimentAudience = {
+  match: ExperimentAudienceMatch
+  segments: ExperimentAudienceSegment[]
 }
 
 export type ExperimentRollout = {
@@ -688,6 +815,7 @@ export type ExperimentRollout = {
     multivariate_feature_option: number
     percentage_allocation: number
   }[]
+  audience?: ExperimentAudience
 }
 
 export type ExpectedDirection =
@@ -822,6 +950,19 @@ export type IdentityOverride = FeatureState & {
   overridden_by?: string | null
 }
 
+export type FeatureSegment = {
+  id: number
+  uuid: string
+  segment: number
+  priority: number
+  environment: number
+  segment_name: string
+  is_feature_specific: boolean
+  // System segments and their overrides are managed by what owns them.
+  is_system_segment: boolean
+  segment_managed_by: SegmentManagedBy
+}
+
 export type FeatureState = {
   change_request?: number
   created_at: string
@@ -838,6 +979,8 @@ export type FeatureState = {
   feature_state_value: FlagsmithValue
   id: number
   identity?: number
+  // Edge only. Core returns the numeric `identity` above instead.
+  identity_uuid?: string
   live_from?: string
   multivariate_feature_state_values: MultivariateFeatureStateValue[]
   updated_at: string
@@ -1187,6 +1330,7 @@ export type Version = {
     ci_commit_sha: string
     image_tag: string
     has_email_provider: boolean
+    experimentation_enabled: boolean
     is_enterprise: boolean
     is_saas: boolean
     'self_hosted_data'?: {
@@ -1209,6 +1353,11 @@ export type Webhook = {
   enabled: boolean
   created_at: string
   updated_at: string
+}
+
+export type HubspotChatToken = {
+  email: string
+  token: string
 }
 
 export type AccountModel = Account & {
@@ -1242,7 +1391,12 @@ export enum StageTriggerType {
   WAIT_FOR = 'WAIT_FOR',
 }
 
-export type StageTriggerBody = { wait_for?: string } | null
+export type StageAbortCondition = { unhealthy?: boolean }
+
+export type StageTriggerBody = {
+  wait_for?: string
+  abort_if?: StageAbortCondition
+} | null
 
 export type StageTrigger = {
   trigger_type: StageTriggerType
@@ -1333,6 +1487,8 @@ export interface UsageEventsList extends AggregateUsageDataItem {
   labels: {
     user_agent: string | null
   }
+  project_id: number | null
+  environment_id: number | null
 }
 
 export type WarehouseConnectionStatus =
@@ -1341,7 +1497,12 @@ export type WarehouseConnectionStatus =
   | 'connected'
   | 'errored'
 
-export type WarehouseType = 'flagsmith' | 'snowflake' | 'clickhouse'
+export type WarehouseType =
+  | 'flagsmith'
+  | 'snowflake'
+  | 'clickhouse'
+  | 'databricks'
+  | 'postgres'
 
 export type SnowflakeConfig = {
   account_identifier: string
@@ -1360,9 +1521,36 @@ export type ClickHouseConfig = {
   secure: boolean
 }
 
+export type DatabricksConfig = {
+  host: string
+  workspace_id: string
+  region: string
+  warehouse_id: string
+  catalog: string
+  schema: string
+}
+
+export type PostgresSslMode = 'require' | 'disable'
+
+export type PostgresConfig = {
+  host: string
+  port: number
+  database: string
+  schema: string
+  username: string
+  sslmode: PostgresSslMode
+}
+
+export type FlagsmithDatabaseConfig = {
+  source: 'flagsmith_database'
+}
+
 export type WarehouseConfigResponse =
   | SnowflakeConfig
   | ClickHouseConfig
+  | DatabricksConfig
+  | PostgresConfig
+  | FlagsmithDatabaseConfig
   | Record<string, never>
 
 export type WarehouseConnectionTestResult = {
@@ -1385,6 +1573,7 @@ export type WarehouseConnection = {
   created_at: string
   total_events_received: number | null
   unique_events_count: number | null
+  last_event_received_at: string | null
 }
 
 export type TrustRelationshipClaimRule = {
@@ -1420,6 +1609,7 @@ export type Res = {
   projects: ProjectSummary[]
   project: Project
   environments: PagedResponse<Environment>
+  allEnvironments: Environment[]
   webhook: Webhook
   webhooks: Webhook[]
   organisationUsage: {
@@ -1446,6 +1636,8 @@ export type Res = {
   healthProviders: HealthProvider[]
   account: Account
   userEmail: {}
+  activateAccount: null
+  resendActivationEmail: null
   groupAdmin: { id: string }
   groups: PagedResponse<UserGroup>
   group: UserGroup
@@ -1511,6 +1703,7 @@ export type Res = {
   groupWithRole: PagedResponse<Role>
   changeRequests: PagedResponse<ChangeRequestSummary>
   updateChangeRequest: ChangeRequest
+  createEnvironmentChangeRequest: ChangeRequest
   groupSummaries: UserGroupSummary[]
   supportedContentType: ContentType[]
   externalResource: PagedResponse<ExternalResource>
@@ -1520,10 +1713,15 @@ export type Res = {
   githubRepos: GithubPaginatedRepos<Repository>
   segmentPriorities: {}
   featureSegment: FeatureState['feature_segment']
+  featureDependencies: { results: DependencyEdge[] }
+  featureDependents: { results: DependencyEdge[] }
+  featureDependency: DependencyEdge
   featureVersions: PagedResponse<FeatureVersion>
   users: User[]
   enableFeatureVersioning: { id: string }
   auditLogItem: AuditLogDetail
+  organisationAuditLogs: PagedResponse<AuditLogItem>
+  organisationAuditLogItem: AuditLogDetail
   featureExport: { id: string }
   featureExports: PagedResponse<FeatureExport>
   flagsmithProjectImport: { id: string }
@@ -1549,10 +1747,14 @@ export type Res = {
   projectChangeRequests: PagedResponse<ChangeRequestSummary>
   projectChangeRequest: ProjectChangeRequest
   actionChangeRequest: {}
+  changeRequest: ChangeRequest
+  // null when the environment has no state for the feature
+  environmentFeatureState: FeatureState | null
   identityTrait: { id: string }
   identityTraits: IdentityTrait[]
   conversionEvents: PagedResponse<ConversionEvent>
   onboardingSupportOptIn: { id: string }
+  hubspotChatToken: HubspotChatToken
   environmentMetrics: {
     metrics: {
       value: number

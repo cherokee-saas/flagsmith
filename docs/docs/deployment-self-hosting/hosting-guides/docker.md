@@ -14,7 +14,9 @@ curl -o docker-compose.yml https://raw.githubusercontent.com/Flagsmith/flagsmith
 docker-compose -f docker-compose.yml up
 ```
 
-Wait for the images to download and run, then visit `http://localhost:8000/`. As a first step, you will need to create a new account at [http://localhost:8000/signup](http://localhost:8000/signup)
+Wait for the images to download and run, then visit [http://localhost:8000](http://localhost:8000). On a fresh install, the dashboard shows a **Welcome to Flagsmith** screen: select **Get Started** to create your admin account and your first organisation. Nothing is printed to the Compose logs for this step.
+
+This first account is a superuser. Once it exists, the dashboard shows the usual login and sign-up pages.
 
 ## Environment Variables
 
@@ -35,6 +37,18 @@ Our Docker images are built against the following CPU architectures:
 - `linux/arm64`
 - `linux/arm/v7`
 
+## Image Format
+
+From version `v2.288.0`, we publish our images with [OCI](https://opencontainers.org/) media types instead of Docker v2 media types. Earlier tags do not change.
+
+Current versions of Docker, containerd and Kubernetes pull OCI images. Some older tools do not. This includes old Docker Engine versions, and private registries or pull-through mirrors that only accept Docker v2 manifests. If you pull or mirror our images through one of these, upgrade it before you upgrade Flagsmith.
+
+To see the media type of a tag, run:
+
+```bash
+docker buildx imagetools inspect flagsmith/flagsmith:<tag>
+```
+
 ## Architecture
 
 The docker-compose file runs the following containers:
@@ -47,11 +61,10 @@ The web user interface communicates via REST to the API that powers the applicat
 
 Once you have created an account and some flags, you can then start using the API with one of the [Flagsmith Client SDKs](https://github.com/Flagsmith?q=client&type=&language=). You will need to override the API endpoint for each SDK to point to [http://localhost:8000/api/v1/](http://localhost:8000/api/v1/).
 
-You can access the Django Admin console to get CRUD access to some of the core tables within the API. You will need to create a superuser account first with the following command:
+You can access the Django Admin console to get CRUD access to some of the core tables within the API. The admin account you created on first run is a superuser. To log in with its email and password, set `ENABLE_ADMIN_ACCESS_USER_PASS: 'true'` in the API's environment and restart; see [Using the Django Admin](/deployment-self-hosting/administration-and-maintenance/using-the-django-admin#authentication). To create another superuser, run:
 
 ```bash
-# Make sure you are in the root directory of this repository
-docker-compose run --rm --entrypoint "python manage.py createsuperuser" api
+docker compose exec flagsmith flagsmith createsuperuser
 ```
 
 You can then access the admin dashboard at [http://localhost:8000/admin/](http://localhost:8000/admin/)
@@ -59,6 +72,15 @@ You can then access the admin dashboard at [http://localhost:8000/admin/](http:/
 ### PostgreSQL Database
 
 The REST API stores all its data within a PostgreSQL database. Schema changes will be carried out automatically when upgrading using Django Migrations.
+
+### Experimentation
+
+To try out [experimentation](/experimentation/connect-a-warehouse), choose **Flagsmith database** in **Environment
+Settings > Warehouse**. The API then receives SDK events at `http://localhost:8000/api/v1/events/` and stores them in
+its PostgreSQL database.
+
+The Flagsmith database is only meant for trying out experimentation. For production, connect a dedicated warehouse
+such as ClickHouse or Databricks.
 
 ## Access Flagsmith Remotely
 

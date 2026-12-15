@@ -1,6 +1,7 @@
 import importlib
 
 from common.core.urls import urlpatterns as core_urlpatterns
+from common.core.utils import is_saas
 from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
@@ -10,6 +11,7 @@ from oauth2_provider import views as oauth2_views
 from oauth2_metadata.views import (
     DynamicClientRegistrationView,
     OAuthAuthorizeView,
+    OAuthRevokeTokenView,
     authorization_server_metadata,
 )
 from users.views import password_reset_redirect
@@ -33,10 +35,6 @@ if not settings.TASK_PROCESSOR_MODE:
         ),
         re_path(r"^api/v1/", include("api.urls.v1", namespace="api-v1")),
         re_path(r"^api/v2/", include("api.urls.v2", namespace="api-v2")),
-        re_path(
-            r"^api/experiments/",
-            include("api.urls.experiments", namespace="api-experiments"),
-        ),
         re_path(
             r"^api/__future__/", include("api.urls.future", namespace="api-future")
         ),
@@ -79,7 +77,7 @@ if not settings.TASK_PROCESSOR_MODE:
                         path("token/", oauth2_views.TokenView.as_view(), name="token"),
                         path(
                             "revoke_token/",
-                            oauth2_views.RevokeTokenView.as_view(),
+                            OAuthRevokeTokenView.as_view(),
                             name="revoke-token",
                         ),
                         path(
@@ -123,6 +121,20 @@ if settings.SCIM_INSTALLED:  # pragma: no cover
             include("scim.urls"),
         ),
     ]
+
+if settings.EDGE_CONTROL_PLANE_INSTALLED:  # pragma: no cover
+    urlpatterns += [
+        path("api/v1/proxy/", include("edge_control_plane.urls")),
+    ]
+    # SaaS images ship the private wheel too, but managing proxy keys via the
+    # API is not released on SaaS yet. Until then, keys are made in Django admin.
+    if not is_saas():
+        urlpatterns += [
+            path(
+                "api/v1/organisations/<int:organisation_pk>/edge-proxy/",
+                include("edge_control_plane.management_urls"),
+            ),
+        ]
 
 if settings.WORKFLOWS_LOGIC_INSTALLED:  # pragma: no cover
     workflow_views = importlib.import_module("workflows_logic.views")

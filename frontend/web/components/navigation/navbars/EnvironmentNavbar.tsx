@@ -1,11 +1,14 @@
-import React, { FC, useRef } from 'react'
+import React, { FC } from 'react'
 import Utils from 'common/utils/utils'
 import Permission from 'common/providers/Permission'
 import classNames from 'classnames'
 import { useGetEnvironmentsQuery } from 'common/services/useEnvironment'
-import BetaFlag from 'components/BetaFlag'
 import SidebarLink from 'components/navigation/SidebarLink'
-import { useGetChangeRequestsQuery } from 'common/services/useChangeRequest'
+import {
+  useGetChangeRequestsQuery,
+  useGetScheduledChangeRequestsQuery,
+} from 'common/services/useChangeRequest'
+import { useExperimentationEnabled } from 'common/hooks/useExperimentationEnabled'
 
 type EnvironmentNavType = {
   projectId: number
@@ -20,8 +23,6 @@ const EnvironmentNavbar: FC<EnvironmentNavType> = ({
   mobile,
   projectId,
 }) => {
-  const date = useRef(moment().toISOString())
-
   const { data: environments } = useGetEnvironmentsQuery(
     {
       projectId: `${projectId}`,
@@ -29,10 +30,8 @@ const EnvironmentNavbar: FC<EnvironmentNavType> = ({
     { skip: !projectId },
   )
 
-  const { data: scheduledData } = useGetChangeRequestsQuery({
-    committed: true,
+  const { data: scheduledData } = useGetScheduledChangeRequestsQuery({
     environmentId,
-    live_from_after: date.current,
     page_size: 1,
   })
 
@@ -53,6 +52,7 @@ const EnvironmentNavbar: FC<EnvironmentNavType> = ({
       changeRequestsData?.count) ||
     0
   const scheduled = scheduledData?.count || 0
+  const { enabled: hasExperiments } = useExperimentationEnabled()
   const inner = (
     <div
       className={classNames(
@@ -79,34 +79,23 @@ const EnvironmentNavbar: FC<EnvironmentNavType> = ({
               >
                 Features
               </SidebarLink>
-              {Utils.getFlagsmithHasFeature('experimental_flags') ? (
-                <SidebarLink
-                  id={mobile ? undefined : 'experiments-link'}
-                  icon='flask'
-                  to={`/project/${projectId}/environment/${environmentId}/experiments`}
-                >
-                  Experiments
-                </SidebarLink>
-              ) : (
-                !Utils.isOrgOnFreePlan() &&
-                Utils.getFlagsmithHasFeature('experiments_fake_door') && (
+              {hasExperiments && (
+                <>
                   <SidebarLink
                     id={mobile ? undefined : 'experiments-link'}
                     icon='flask'
                     to={`/project/${projectId}/environment/${environmentId}/experiments`}
                   >
-                    <BetaFlag title='Coming soon'>Experiments</BetaFlag>
+                    Experiments
                   </SidebarLink>
-                )
-              )}
-              {Utils.getFlagsmithHasFeature('experiment_metrics') && (
-                <SidebarLink
-                  id={mobile ? undefined : 'metrics-link'}
-                  icon='bar-chart'
-                  to={`/project/${projectId}/environment/${environmentId}/metrics`}
-                >
-                  Metrics
-                </SidebarLink>
+                  <SidebarLink
+                    id={mobile ? undefined : 'metrics-link'}
+                    icon='bar-chart'
+                    to={`/project/${projectId}/environment/${environmentId}/metrics`}
+                  >
+                    Metrics
+                  </SidebarLink>
+                </>
               )}
               <SidebarLink
                 id='scheduled-link'

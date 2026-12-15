@@ -1,25 +1,48 @@
+import json
+import uuid
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
+import openfeature.api as openfeature_api
+import psycopg2
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from django.db import connection as django_connection
 from django.urls import reverse
+from django.utils import timezone
 from flag_engine.segments.constants import EQUAL
+from openfeature.provider.in_memory_provider import InMemoryFlag, InMemoryProvider
+from psycopg2 import sql
+from psycopg2.extensions import cursor as PgCursor
 from pytest_mock import MockerFixture
 
+import experimentation.warehouses
 from core.dataclasses import AuthorData
 from environments.models import Environment
-from experimentation import ingestion_sync_service
-from experimentation.dataclasses import AudienceSpec, RolloutSpec
+from experimentation.constants import WAREHOUSES_FLAG
+from experimentation.dataclasses import (
+    AudienceSpec,
+    RolloutSpec,
+)
 from experimentation.models import (
     Experiment,
     ExperimentStatus,
     Metric,
     WarehouseConnection,
+    WarehouseConnectionStatus,
+    WarehouseDeliveryStatus,
     WarehouseType,
 )
 from experimentation.services import apply_experiment_rollout
+from experimentation.warehouses.constants import FLAGSMITH_DATABASE_SOURCE
+from features.future.types import Variant
 from features.models import Feature
 from features.multivariate.models import MultivariateFeatureOption
-from features.versioning.dataclasses import MultivariateValueChangeSet
+from integrations.flagsmith.client import DEFAULT_OPENFEATURE_DOMAIN
 from projects.models import Project
 from segments.models import Condition, Segment, SegmentRule
 from users.models import FFAdminUser
@@ -31,26 +54,26 @@ class RolloutSpecFactory(Protocol):
         *,
         rollout_percentage: float = ...,
         enabled: bool = ...,
-        multivariate_values: list[MultivariateValueChangeSet] | None = ...,
+        variants: list[Variant] | None = ...,
         audience: AudienceSpec | None = ...,
     ) -> RolloutSpec: ...
 
 
-@pytest.fixture(autouse=True)
-def mock_ingestion_redis_client(mocker: MockerFixture) -> None:
-    ingestion_sync_service._get_client.cache_clear()
-    mocker.patch("experimentation.ingestion_sync_service.RedisCluster.from_url")
+class SetWarehousesFlagFixture(Protocol):
+    def __call__(self, value: dict[str, object] | str) -> None: ...
 
 
-@pytest.fixture(autouse=True)
-def mock_provision_external_warehouse_ingestion_infrastructure(
-    mocker: MockerFixture,
-) -> None:
-    # Creating an external warehouse connection enqueues provisioning, which
-    # runs synchronously under test; stub it so tests don't reach AWS.
-    mocker.patch(
-        "experimentation.tasks.provision_external_warehouse_ingestion_infrastructure",
-    )
+@pytest.fixture()
+def set_warehouses_flag() -> SetWarehousesFlagFixture:
+    def _set_warehouses_flag(value: dict[str, object] | str) -> None:
+        raw = value if isinstance(value, str) else json.dumps(value)
+        flag = InMemoryFlag(variants={"value": raw}, default_variant="value")
+        openfeature_api.set_provider(
+            InMemoryProvider({WAREHOUSES_FLAG: flag}),
+            domain=DEFAULT_OPENFEATURE_DOMAIN,
+        )
+
+    return _set_warehouses_flag
 
 
 @pytest.fixture()
@@ -102,7 +125,7 @@ def experiment_with_rollout(
     multivariate_options: list[MultivariateFeatureOption],
     admin_user: FFAdminUser,
 ) -> Experiment:
-    option_a, option_b, _ = multivariate_options
+    option_a, option_b, option_c = multivariate_options
     apply_experiment_rollout(
         experiment,
         RolloutSpec(
@@ -110,9 +133,10 @@ def experiment_with_rollout(
             rollout_percentage=20.0,
             feature_state_value="control",
             value_type="string",
-            multivariate_values=[
-                MultivariateValueChangeSet(option_a.id, 50.0),
-                MultivariateValueChangeSet(option_b.id, 50.0),
+            variants=[
+                {"id": option_a.id, "weight": 50.0},
+                {"id": option_b.id, "weight": 50.0},
+                {"id": option_c.id, "weight": 0.0},
             ],
             author=AuthorData(user=admin_user),
         ),
@@ -141,12 +165,178 @@ def clickhouse_connection(
 
 
 @pytest.fixture()
-def rollout_spec(admin_user: FFAdminUser) -> RolloutSpecFactory:
+def databricks_connection(
+    environment: Environment,
+) -> WarehouseConnection:
+    connection: WarehouseConnection = WarehouseConnection.objects.create(
+        environment=environment,
+        warehouse_type=WarehouseType.DATABRICKS,
+        name="Production Databricks",
+        config={
+            "host": "acme.cloud.databricks.com",
+            "workspace_id": "1234567890",
+            "region": "us-east-1",
+            "warehouse_id": "abc123",
+            "catalog": "main",
+            "schema": "flagsmith_exp",
+        },
+        credentials={"client_id": "sp-id", "client_secret": "sp-secret"},
+    )
+    return connection
+
+
+@pytest.fixture(scope="session")
+def snowflake_private_key() -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(scope="session")
+def snowflake_private_key_pem(snowflake_private_key: rsa.RSAPrivateKey) -> str:
+    return snowflake_private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.fixture()
+def snowflake_connection(
+    environment: Environment,
+    snowflake_private_key_pem: str,
+) -> WarehouseConnection:
+    connection: WarehouseConnection = WarehouseConnection.objects.create(
+        environment=environment,
+        warehouse_type=WarehouseType.SNOWFLAKE,
+        name="Production Snowflake",
+        config={
+            "account_identifier": "acme-org_prod",
+            "warehouse": "FLAGSMITH_WH",
+            "database": "FLAGSMITH",
+            "schema": "FLAGSMITH_EXP",
+            "role": "FLAGSMITH_ROLE",
+            "user": "flagsmith_service",
+        },
+        credentials={"private_key": snowflake_private_key_pem},
+    )
+    return connection
+
+
+WAREHOUSE_SQL_DIR = Path(experimentation.warehouses.__file__).parent / "sql"
+POSTGRES_EVENTS_SQL_PATH = WAREHOUSE_SQL_DIR / "postgres" / "events.sql"
+
+
+@dataclass
+class PostgresWarehouseSchema:
+    """An events table in its own schema, managed over a separate autocommit
+    session so the provider's own connections see it."""
+
+    cursor: PgCursor
+    schema: str
+    config: dict[str, object]
+    password: str
+
+
+@pytest.fixture()
+def postgres_warehouse_schema(db: None) -> Iterator[PostgresWarehouseSchema]:
+    settings = django_connection.settings_dict
+    schema = f"exp_{uuid.uuid4().hex[:12]}"
+    with closing(
+        psycopg2.connect(
+            host=settings["HOST"],
+            port=settings["PORT"],
+            dbname=settings["NAME"],
+            user=settings["USER"],
+            password=settings["PASSWORD"],
+        )
+    ) as admin:
+        admin.autocommit = True
+        with admin.cursor() as cursor:
+            cursor.execute(
+                POSTGRES_EVENTS_SQL_PATH.read_text().replace("flagsmith_exp", schema)
+            )
+            yield PostgresWarehouseSchema(
+                cursor=cursor,
+                schema=schema,
+                config={
+                    "host": settings["HOST"],
+                    "port": int(settings["PORT"]),
+                    "database": settings["NAME"],
+                    "schema": schema,
+                    "username": settings["USER"],
+                    "sslmode": "disable",
+                },
+                password=settings["PASSWORD"],
+            )
+            cursor.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
+            )
+
+
+@pytest.fixture()
+def postgres_connection(
+    environment: Environment,
+    postgres_warehouse_schema: PostgresWarehouseSchema,
+) -> WarehouseConnection:
+    connection: WarehouseConnection = WarehouseConnection.objects.create(
+        environment=environment,
+        warehouse_type=WarehouseType.POSTGRES,
+        name="Production PostgreSQL",
+        config=postgres_warehouse_schema.config,
+        credentials={"password": postgres_warehouse_schema.password},
+    )
+    return connection
+
+
+@pytest.fixture()
+def flagsmith_database_connection(
+    environment: Environment,
+) -> WarehouseConnection:
+    connection: WarehouseConnection = WarehouseConnection.objects.create(
+        environment=environment,
+        warehouse_type=WarehouseType.POSTGRES,
+        name="Flagsmith database",
+        config={"source": FLAGSMITH_DATABASE_SOURCE},
+    )
+    return connection
+
+
+@pytest.fixture()
+def failing_delivery_status(
+    clickhouse_connection: WarehouseConnection,
+) -> WarehouseDeliveryStatus:
+    status: WarehouseDeliveryStatus = WarehouseDeliveryStatus.objects.create(
+        connection=clickhouse_connection,
+        status=WarehouseConnectionStatus.ERRORED,
+        detail="Authentication failed.",
+        updated_at=timezone.now(),
+    )
+    return status
+
+
+@pytest.fixture()
+def successful_delivery_status(
+    clickhouse_connection: WarehouseConnection,
+) -> WarehouseDeliveryStatus:
+    status: WarehouseDeliveryStatus = WarehouseDeliveryStatus.objects.create(
+        connection=clickhouse_connection,
+        status=WarehouseConnectionStatus.CONNECTED,
+        updated_at=timezone.now(),
+    )
+    return status
+
+
+@pytest.fixture()
+def rollout_spec(
+    admin_user: FFAdminUser,
+    multivariate_options: list[MultivariateFeatureOption],
+) -> RolloutSpecFactory:
+    """Make rollout specs, with every variant weighted 0 unless given."""
+
     def _make(
         *,
         rollout_percentage: float = 100.0,
         enabled: bool = True,
-        multivariate_values: list[MultivariateValueChangeSet] | None = None,
+        variants: list[Variant] | None = None,
         audience: AudienceSpec | None = None,
     ) -> RolloutSpec:
         return RolloutSpec(
@@ -154,7 +344,11 @@ def rollout_spec(admin_user: FFAdminUser) -> RolloutSpecFactory:
             rollout_percentage=rollout_percentage,
             feature_state_value="control",
             value_type="string",
-            multivariate_values=multivariate_values or [],
+            variants=(
+                [{"id": option.id, "weight": 0.0} for option in multivariate_options]
+                if variants is None
+                else variants
+            ),
             author=AuthorData(user=admin_user),
             audience=audience,
         )

@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db.models import QuerySet
 
 from app_analytics import constants
+from app_analytics.analytics_db_service import using_analytics_replica
 from app_analytics.cache import APIUsageCache
 from app_analytics.influxdb_wrapper import InfluxDBWrapper, build_filter_string
 from app_analytics.models import FeatureEvaluationBucket, Resource
@@ -48,7 +49,10 @@ def get_features_in_use(
     if settings.USE_POSTGRES_FOR_ANALYTICS:
         feature_names = _get_feature_names_in_use_from_analytics_db(environment, since)
     elif settings.INFLUXDB_TOKEN:
-        feature_names = _get_feature_names_in_use_from_influxdb(environment, since)
+        try:
+            feature_names = _get_feature_names_in_use_from_influxdb(environment, since)
+        except Exception:
+            return None
     else:
         return None
     features_in_use: QuerySet[Feature] = Feature.objects.filter(
@@ -63,7 +67,7 @@ def _get_feature_names_in_use_from_analytics_db(
     since: datetime | None = None,
 ) -> list[str]:
     # NOTE: Neighbour buckets may bleed depending on `since`
-    buckets = FeatureEvaluationBucket.objects.filter(
+    buckets = using_analytics_replica(FeatureEvaluationBucket.objects).filter(
         environment_id=environment.pk,
         bucket_size=constants.ANALYTICS_READ_BUCKET_SIZE,
         created_at__gte=since,
@@ -91,6 +95,7 @@ def _get_feature_names_in_use_from_influxdb(
             '|> distinct(column: "feature_id") '
             '|> yield(name: "distinct")'
         ),
+        return_empty_on_error=False,
     )
     return [
         feature_name

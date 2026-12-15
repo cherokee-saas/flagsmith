@@ -3,6 +3,7 @@ import ProjectStore from 'common/stores/project-store'
 import Project from 'common/project'
 import {
   ContentType,
+  DiffValue,
   FeatureState,
   FlagsmithValue,
   MultivariateFeatureStateValue,
@@ -25,6 +26,7 @@ import { getDefaultVariantKey } from './multivariate'
 import { featureStateToValue } from './featureStateToValue'
 import { defaultFlags } from 'common/stores/default-flags'
 import Color from 'color'
+import { getContrastColour, getProjectColour } from './paletteColour'
 import { selectBuildVersion } from 'common/services/useBuildVersion'
 import { getStore } from 'common/store'
 import { TRACKED_UTMS, UtmsType } from 'common/types/utms'
@@ -61,22 +63,12 @@ export type PaidFeature =
 
 export type AppFeature = PaidFeature | 'FEATURE_HEALTH'
 
-// Define a type for plan categories
-type Plan = 'free' | 'start-up' | 'scale-up' | 'enterprise' | null
-
-export const planNames = {
-  enterprise: 'Enterprise',
-  free: 'Free',
-  scaleUp: 'Scale-Up',
-  startup: 'Startup',
-}
+export { planNames } from './plans'
+export type { Plan } from './plans'
+import { Plan, planNames } from './plans'
 import BaseUtils from './base/_utils'
+import { copyToClipboard } from './copyToClipboard'
 const Utils = Object.assign({}, BaseUtils, {
-  appendImage: (src: string) => {
-    const img = document.createElement('img')
-    img.src = src
-    document.body.appendChild(img)
-  },
   calculateControl(
     multivariateOptions: MultivariateOption[],
     variations?: MultivariateFeatureStateValue[],
@@ -148,19 +140,7 @@ const Utils = Object.assign({}, BaseUtils, {
     return res
   },
 
-  copyToClipboard: async (
-    value: string,
-    successMessage?: string,
-    errorMessage?: string,
-  ) => {
-    try {
-      await navigator.clipboard.writeText(value)
-      toast(successMessage ?? 'Copied to clipboard')
-    } catch (error) {
-      toast(errorMessage ?? 'Failed to copy to clipboard')
-      throw error
-    }
-  },
+  copyToClipboard,
 
   displayLimitAlert(type: string, percentage: number | undefined) {
     const envOrProject =
@@ -213,15 +193,7 @@ const Utils = Object.assign({}, BaseUtils, {
   ) {
     return contentTypes?.find((c: ContentType) => c[model] === type) || null
   },
-  getContrastColour(backgroundColor: string | null | undefined): string {
-    if (!backgroundColor) return 'white'
-
-    try {
-      return Color(backgroundColor).luminosity() > 0.179 ? 'black' : 'white'
-    } catch {
-      return 'white'
-    }
-  },
+  getContrastColour,
   getCreateProjectPermission(organisation: Organisation) {
     if (organisation?.restrict_project_create_to_admin) {
       return OrganisationPermission.ADMIN
@@ -519,9 +491,7 @@ const Utils = Object.assign({}, BaseUtils, {
     return !!found
   },
 
-  getProjectColour(index: number) {
-    return Constants.projectColors[index % (Constants.projectColors.length - 1)]
-  },
+  getProjectColour,
 
   getRequiredPlan: (feature: PaidFeature) => {
     let plan
@@ -543,29 +513,6 @@ const Utils = Object.assign({}, BaseUtils, {
         plan = 'enterprise'
         break
       }
-      case 'WAREHOUSE': {
-        const remoteValue = Utils.getFlagsmithJSONValue(
-          'experimentation_warehouse_connection',
-          [],
-        )
-        let remotePlans: string[] = []
-        if (Array.isArray(remoteValue)) {
-          remotePlans = remoteValue
-        } else if (Array.isArray(remoteValue?.allowed_plans)) {
-          remotePlans = remoteValue.allowed_plans
-        }
-        const allowedPlans = [...remotePlans, 'enterprise']
-        const planHierarchy: Plan[] = [
-          'free',
-          'start-up',
-          'scale-up',
-          'enterprise',
-        ]
-        plan =
-          planHierarchy.find((p) => allowedPlans.includes(p)) || 'enterprise'
-        break
-      }
-
       case 'SCHEDULE_FLAGS':
       case 'CREATE_ADDITIONAL_PROJECT':
       case '2FA':
@@ -761,9 +708,15 @@ const Utils = Object.assign({}, BaseUtils, {
     )
   },
 
-  sanitiseDiffString: (value: FlagsmithValue) => {
+  sanitiseDiffString: (value: DiffValue | undefined): string => {
     if (value === undefined || value === null) {
       return ''
+    }
+    if (value === '') {
+      return '""'
+    }
+    if (typeof value === 'object') {
+      return JSON.stringify(value, null, 2)
     }
     return `${value}`
   },

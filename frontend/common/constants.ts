@@ -1,6 +1,7 @@
 import { OAuthType } from './types/requests'
 import { SegmentCondition } from './types/responses'
 import Utils from './utils/utils'
+import { TAG_COLOURS } from './theme/tagColours'
 import Project from './project'
 import { integrationCategories } from 'components/pages/IntegrationsPage'
 import {
@@ -91,6 +92,9 @@ const keywordsReactNative = {
   ...keywords,
   NPM_CLIENT: '@flagsmith/react-native',
 }
+// Set before logging out after a password change, so the login page can say why.
+export const PASSWORD_CHANGED_SESSION_KEY = 'password_changed'
+
 const Constants = {
   archivedTag: { color: '#8f8f8f', label: 'Archived' },
   codeHelp: {
@@ -282,9 +286,30 @@ const Constants = {
       'category': 'Onboarding',
       'event': 'Onboarding AI connect used',
     },
+    // tab: 'manual' | 'ai'.
+    'ONBOARDING_CONNECT_TAB_SELECTED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding connect tab selected',
+    },
+    // A new user fell back to the legacy page without an arm: the entry
+    // decision timed out or failed. reason: 'timeout' | 'error'.
+    'ONBOARDING_ENTRY_FALLBACK': {
+      'category': 'Onboarding',
+      'event': 'Onboarding entry fallback',
+    },
     'ONBOARDING_FLAG_TOGGLED': {
       'category': 'Onboarding',
       'event': 'Onboarding flag toggled',
+    },
+    // enabled: the value the user tried to set.
+    'ONBOARDING_FLAG_TOGGLE_FAILED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding flag toggle failed',
+    },
+    // The user finished onboarding. step: 'rollout' | 'experiment' | 'remote-config'.
+    'ONBOARDING_NEXT_STEP_SELECTED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding next step selected',
     },
     'ONBOARDING_ROLLOUT_CONTINUED': {
       'category': 'Onboarding',
@@ -308,6 +333,31 @@ const Constants = {
     'ONBOARDING_ROLLOUT_VIEWED': {
       'category': 'Onboarding',
       'event': 'Onboarding rollout quest viewed',
+    },
+    // The first SDK evaluation, as seen by the onboarding page. Users who
+    // connect after leaving it only show up in the backend.
+    'ONBOARDING_SDK_CONNECTED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding SDK connected',
+    },
+    'ONBOARDING_SDK_SELECTED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding SDK selected',
+    },
+    // duration_ms: from opening the page until it is ready (or fails).
+    'ONBOARDING_SETUP_FAILED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding setup failed',
+    },
+    'ONBOARDING_SETUP_FINISHED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding setup finished',
+    },
+    // Carries what the user had done, to tell an early skip from one after
+    // trying to connect. ms_on_page: time since the page became usable.
+    'ONBOARDING_SKIPPED': {
+      'category': 'Onboarding',
+      'event': 'Onboarding skipped',
     },
     'ONBOARDING_SNIPPET_COPIED': {
       'category': 'Onboarding',
@@ -629,10 +679,12 @@ const Constants = {
   pages: {
     'ACCOUNT': 'Account Page',
     'AUDIT_LOG': 'Audit Log Page',
+    'CHECK_EMAIL': 'Check Email Page',
     'COMING_SOON': 'Coming Soon Page',
     'CREATE_ENVIRONMENT': 'Create Environment Page',
     'CREATE_ORGANISATION': 'Create Organisation Page',
     'DOCUMENTATION': 'Documentation Page',
+    'EMAIL_ACTIVATION': 'Email Activation Page',
     'ENVIRONMENT_SETTINGS': 'Environment Settings Page',
     'FEATURES': 'Features Page',
     'HOME': 'Home Page',
@@ -649,14 +701,6 @@ const Constants = {
     'USERS': 'Users Page',
     'WHAT_ARE_FEATURE_FLAGS': 'What are feature flags Page',
   },
-  projectColors: [
-    '#906AF6',
-    '#FAE392',
-    '#42D0EB',
-    '#56CCAD',
-    '#FFBE71',
-    '#F57C78',
-  ],
   projectPermissions: (perm: ProjectPermission) => {
     return `To use this feature you need the <i>${ProjectPermissionDescriptions[perm]}</i> permission for this project.<br/>Please contact a member of this project who has administrator privileges.`
   },
@@ -698,6 +742,8 @@ const Constants = {
       'Environments are versions of your projects, environments within a project all share the same features but can be individually turned on/off or have different values.',
     ENVIRONMENT_OVERRIDE_DESCRIPTION: (name: string) =>
       `Features are created once per project<br/>but their <strong>value</strong> and <strong>enabled state</strong> are set per environment.<br/>Saving this feature will override the <strong>${name}</strong> environment.`,
+    FEATURE_DEPENDENCIES_DESCRIPTION:
+      'Gate this feature behind other features. A dependency applies to this environment only. It beats segment overrides, and an identity override beats it.',
     FEATURE_FLAG_DESCRIPTION:
       'A feature that you can turn on or off per environment or user, e.g. instant messaging for a mobile app or an endpoint for an API.',
     HIDE_FROM_SDKS_DESCRIPTION:
@@ -724,28 +770,7 @@ const Constants = {
     WEBHOOKS_DESCRIPTION:
       'Receive a webhook for when feature values are changed.',
   },
-  tagColors: [
-    '#3d4db6',
-    '#ea5a45',
-    '#c6b215',
-    '#60bd4e',
-    '#fe5505',
-    '#1492f4',
-    '#14c0f4',
-    '#c277e0',
-    '#039587',
-    '#344562',
-    '#ffa500',
-    '#3cb371',
-    '#d3d3d3',
-    '#5D6D7E',
-    '#641E16',
-    '#5B2C6F',
-    '#D35400',
-    '#F08080',
-    '#AAC200',
-    '#DE3163',
-  ],
+  tagColors: TAG_COLOURS,
   untaggedTag: { color: '#dedede', label: 'Untagged' },
 }
 

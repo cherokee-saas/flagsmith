@@ -1,6 +1,7 @@
 import { ChangeEvent, FC, useEffect, useState } from 'react'
 import { useHistory, useLocation } from 'react-router-dom'
 import Utils from 'common/utils/utils'
+import { useExperimentationEnabled } from 'common/hooks/useExperimentationEnabled'
 import { useRouteContext } from 'components/providers/RouteContext'
 import {
   useCreateMetricMutation,
@@ -14,6 +15,7 @@ import { Metric, WarehouseType } from 'common/types/responses'
 import useDebouncedSearch from 'common/useDebouncedSearch'
 import Button from 'components/base/forms/Button'
 import Icon from 'components/icons/Icon'
+import EmptyState from 'components/EmptyState'
 import PageTitle from 'components/PageTitle'
 import Paging from 'components/Paging'
 import CreateMetricForm from 'components/experiments/CreateMetricForm'
@@ -29,7 +31,9 @@ import './MetricsPage.scss'
 
 const WAREHOUSE_TYPE_LABEL: Record<WarehouseType, string> = {
   clickhouse: 'ClickHouse',
+  databricks: 'Databricks',
   flagsmith: 'Flagsmith',
+  postgres: 'PostgreSQL',
   snowflake: 'Snowflake',
 }
 
@@ -47,7 +51,8 @@ const MetricsPage: FC = () => {
     useUpdateMetricMutation()
   const [deleteMetric] = useDeleteMetricMutation()
 
-  const isEnabled = Utils.getFlagsmithHasFeature('experiment_metrics')
+  const { enabled: isEnabled, isLoading: isLoadingFeature } =
+    useExperimentationEnabled()
   const params = new URLSearchParams(location.search)
   const isCreating = params.get('create') === 'true'
   const editParam = params.get('edit')
@@ -55,18 +60,22 @@ const MetricsPage: FC = () => {
     editParam && !isNaN(Number(editParam)) ? Number(editParam) : null
 
   useEffect(() => {
-    if (!isEnabled && environmentId && projectId) {
+    if (!isLoadingFeature && !isEnabled && environmentId && projectId) {
       history.replace(
         `/project/${projectId}/environment/${environmentId}/features`,
       )
     }
-  }, [isEnabled, environmentId, projectId, history])
+  }, [isLoadingFeature, isEnabled, environmentId, projectId, history])
 
   useEffect(() => {
     setPage(1)
   }, [search])
 
-  const { data: metricsData, isLoading } = useGetMetricsQuery(
+  const {
+    data: metricsData,
+    error: metricsError,
+    isLoading,
+  } = useGetMetricsQuery(
     {
       environmentId: environmentId ?? '',
       page,
@@ -76,18 +85,37 @@ const MetricsPage: FC = () => {
     { skip: !environmentId || !isEnabled },
   )
 
-  const { data: warehouseConnections } = useGetWarehouseConnectionsQuery(
-    { environmentId: environmentId ?? '', exclude_event_stats: true },
-    { skip: !environmentId || !isEnabled },
-  )
-
-  const { data: editedMetric, isFetching: isFetchingEditedMetric } =
-    useGetMetricQuery(
-      { environmentId: environmentId ?? '', metricId: editingId ?? 0 },
-      { skip: !environmentId || !isEnabled || editingId === null },
+  const { data: warehouseConnections, error: warehouseError } =
+    useGetWarehouseConnectionsQuery(
+      { environmentId: environmentId ?? '', exclude_event_stats: true },
+      { skip: !environmentId || !isEnabled },
     )
 
+  const {
+    data: editedMetric,
+    error: editedMetricError,
+    isFetching: isFetchingEditedMetric,
+  } = useGetMetricQuery(
+    { environmentId: environmentId ?? '', metricId: editingId ?? 0 },
+    { skip: !environmentId || !isEnabled || editingId === null },
+  )
+
   if (!environmentId || !projectId || !isEnabled) return null
+
+  const isForbidden = [metricsError, warehouseError, editedMetricError].some(
+    (error) => error && 'status' in error && error.status === 403,
+  )
+  if (isForbidden) {
+    return (
+      <div className='app-container container'>
+        <PageTitle title='Metrics' />
+        <EmptyState
+          icon='lock'
+          title='You do not have permission to view this page'
+        />
+      </div>
+    )
+  }
 
   const connection = warehouseConnections?.[0]
   const warehouseLabel = connection
@@ -99,14 +127,11 @@ const MetricsPage: FC = () => {
   const metrics = metricsData?.results
   const metricCount = metricsData?.count ?? 0
   const hasActiveSearch = !!search
-  const version =
-    Number(Utils.getFlagsmithValue('experiment_metrics')) ||
-    DEFAULT_METRIC_DEFINITION_VERSION
 
   const handleCreate = async (state: MetricFormState) => {
     try {
       await createMetric({
-        body: buildMetricPayload(state, version),
+        body: buildMetricPayload(state, DEFAULT_METRIC_DEFINITION_VERSION),
         environmentId,
       }).unwrap()
       toast('Metric created successfully')
@@ -119,7 +144,7 @@ const MetricsPage: FC = () => {
   const handleUpdate = (metric: Metric) => async (state: MetricFormState) => {
     try {
       await updateMetric({
-        body: buildMetricPayload(state, version),
+        body: buildMetricPayload(state, DEFAULT_METRIC_DEFINITION_VERSION),
         environmentId,
         metricId: metric.id,
       }).unwrap()

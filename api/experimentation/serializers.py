@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from django.db import transaction
@@ -6,9 +7,13 @@ from rest_framework import serializers
 
 from core.dataclasses import AuthorData
 from environments.models import Environment
-from experimentation.constants import MAX_AUDIENCE_SEGMENTS
+from experimentation.constants import (
+    MAX_AUDIENCE_SEGMENTS,
+    WAREHOUSE_CONNECTION_NAME_MAX_LENGTH,
+)
 from experimentation.dataclasses import (
     AudienceSpec,
+    RolloutDecisionSpec,
     RolloutSpec,
     WarehouseEventStats,
 )
@@ -23,6 +28,7 @@ from experimentation.models import (
     ExperimentStatus,
     Metric,
     MetricDirection,
+    RolloutDecision,
     WarehouseConnection,
     WarehouseConnectionStatus,
     WarehouseType,
@@ -33,27 +39,32 @@ from experimentation.services import (
 )
 from experimentation.types import MetricExperimentResult
 from experimentation.warehouse_validation import (
-    CONFIG_VALIDATORS,
     validate_credentials,
+    validate_warehouse_type_allowed,
 )
+from experimentation.warehouses.postgres import is_flagsmith_database_config
+from experimentation.warehouses.registry import get_warehouse
 from features.feature_states.serializers import (
     FeatureValueSerializer,
     MultivariateValueSerializer,
 )
 from features.feature_types import MULTIVARIATE
+from features.future.types import Variant
 from features.models import Feature
 from features.multivariate.serializers import NestedMultivariateFeatureOptionSerializer
-from features.versioning.dataclasses import MultivariateValueChangeSet
 
 
 class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignore[type-arg]
-    name = serializers.CharField(max_length=255, required=False)
+    name = serializers.CharField(
+        max_length=WAREHOUSE_CONNECTION_NAME_MAX_LENGTH, required=False
+    )
     config = serializers.JSONField(required=False, allow_null=True)
     credentials = serializers.JSONField(
         required=False, allow_null=True, write_only=True
     )
     total_events_received = serializers.SerializerMethodField()
     unique_events_count = serializers.SerializerMethodField()
+    last_event_received_at = serializers.SerializerMethodField()
 
     class Meta:
         model = WarehouseConnection
@@ -68,6 +79,7 @@ class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignor
             "created_at",
             "total_events_received",
             "unique_events_count",
+            "last_event_received_at",
         )
         read_only_fields = ("id", "status", "status_detail", "created_at")
 
@@ -81,6 +93,11 @@ class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignor
             and getattr(self.instance, "warehouse_type", "") != warehouse_type
         )
 
+        validate_warehouse_type_allowed(
+            warehouse_type,
+            self.instance,  # type: ignore[arg-type]
+            self.context.get("environment"),
+        )
         validate_credentials(attrs, warehouse_type, self.instance)  # type: ignore[arg-type]
 
         if "config" not in attrs and self.instance is not None and not type_changed:
@@ -88,21 +105,16 @@ class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignor
 
         config: dict[str, Any] | None = attrs.get("config")
 
-        if config_validator := CONFIG_VALIDATORS.get(warehouse_type):
-            stored = (
-                getattr(self.instance, "config", None)
-                if self.instance is not None
-                and not type_changed
-                and isinstance(getattr(self.instance, "config", None), dict)
-                else None
-            )
-            attrs["config"] = config_validator(config or {}, stored=stored)
-        elif warehouse_type == WarehouseType.FLAGSMITH:
-            if config:
-                raise serializers.ValidationError(
-                    {"config": "Flagsmith warehouse does not accept configuration."}
-                )
-            attrs["config"] = None
+        stored = (
+            getattr(self.instance, "config", None)
+            if self.instance is not None
+            and not type_changed
+            and isinstance(getattr(self.instance, "config", None), dict)
+            else None
+        )
+        attrs["config"] = get_warehouse(warehouse_type).validate_config(
+            config or {}, stored=stored
+        )
 
         if type_changed:
             attrs["status"] = WarehouseConnectionStatus.CREATED
@@ -117,7 +129,9 @@ class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignor
         warehouse_type: str = validated_data["warehouse_type"]
 
         if not validated_data.get("name"):
-            validated_data["name"] = self._generate_name(warehouse_type, environment)
+            validated_data["name"] = self._generate_name(
+                warehouse_type, validated_data.get("config"), environment
+            )
 
         result: WarehouseConnection = super().create(validated_data)
         return result
@@ -130,10 +144,21 @@ class WarehouseConnectionSerializer(serializers.ModelSerializer):  # type: ignor
         stats: WarehouseEventStats | None = obj.event_stats
         return stats.unique_events_count if stats else None
 
+    def get_last_event_received_at(self, obj: WarehouseConnection) -> datetime | None:
+        stats: WarehouseEventStats | None = obj.event_stats
+        return stats.last_event_at if stats else None
+
     @staticmethod
-    def _generate_name(warehouse_type: str, environment: Environment) -> str:
-        label = WarehouseType(warehouse_type).label
-        return f"{label} Warehouse - {environment.name}"
+    def _generate_name(
+        warehouse_type: str, config: object, environment: Environment
+    ) -> str:
+        if is_flagsmith_database_config(config):
+            name = f"Flagsmith database - {environment.name}"
+        else:
+            name = (
+                f"{WarehouseType(warehouse_type).label} Warehouse - {environment.name}"
+            )
+        return name[:WAREHOUSE_CONNECTION_NAME_MAX_LENGTH]
 
 
 class MetricSerializer(serializers.ModelSerializer):  # type: ignore[type-arg]
@@ -256,7 +281,7 @@ class ExperimentRolloutSerializer(serializers.Serializer):  # type: ignore[type-
     )
     feature_state_value = FeatureValueSerializer(required=True)
     multivariate_feature_state_values = MultivariateValueSerializer(
-        many=True, required=False
+        many=True, required=True
     )
     # Omitted leaves the stored audience unchanged; an empty segment_ids list
     # targets every identity in the environment.
@@ -271,12 +296,12 @@ class ExperimentRolloutSerializer(serializers.Serializer):  # type: ignore[type-
             rollout_percentage=data["rollout_percentage"],
             feature_state_value=value["value"],
             value_type=value["type"],
-            multivariate_values=[
-                MultivariateValueChangeSet(
-                    multivariate_feature_option_id=mv["multivariate_feature_option"],
-                    percentage_allocation=mv["percentage_allocation"],
+            variants=[
+                Variant(
+                    id=mv["multivariate_feature_option"],
+                    weight=mv["percentage_allocation"],
                 )
-                for mv in data.get("multivariate_feature_state_values", [])
+                for mv in data["multivariate_feature_state_values"]
             ],
             author=AuthorData.from_request(request),
             audience=(
@@ -287,6 +312,39 @@ class ExperimentRolloutSerializer(serializers.Serializer):  # type: ignore[type-
                 if audience is not None
                 else None
             ),
+        )
+
+
+class ExperimentRolloutDecisionSerializer(serializers.Serializer):  # type: ignore[type-arg]
+    rollout_decision = serializers.ChoiceField(choices=RolloutDecision.choices)
+    rollout_variant = serializers.IntegerField(required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        experiment: Experiment = self.context["experiment"]
+        rollout_variant: int | None = attrs.get("rollout_variant")
+        if attrs["rollout_decision"] != RolloutDecision.VARIANT:
+            if rollout_variant is not None:
+                raise serializers.ValidationError(
+                    {"rollout_variant": "Only allowed when rolling out a variant."}
+                )
+            return attrs
+        if rollout_variant is None:
+            raise serializers.ValidationError(
+                {"rollout_variant": "Required when rolling out a variant."}
+            )
+        if not experiment.feature.multivariate_options.filter(
+            id=rollout_variant
+        ).exists():
+            raise serializers.ValidationError(
+                {"rollout_variant": "Variant not found for the experiment's feature."}
+            )
+        return attrs
+
+    @staticmethod
+    def to_spec(data: dict[str, Any]) -> RolloutDecisionSpec:
+        return RolloutDecisionSpec(
+            decision=data["rollout_decision"],
+            rollout_variant_id=data.get("rollout_variant"),
         )
 
 
@@ -316,6 +374,8 @@ class ExperimentSerializer(serializers.ModelSerializer):  # type: ignore[type-ar
             "updated_at",
             "started_at",
             "ended_at",
+            "rollout_decision",
+            "rollout_variant",
         )
         read_only_fields = (
             "id",
@@ -324,6 +384,8 @@ class ExperimentSerializer(serializers.ModelSerializer):  # type: ignore[type-ar
             "updated_at",
             "started_at",
             "ended_at",
+            "rollout_decision",
+            "rollout_variant",
         )
 
     def validate_feature(self, feature: Any) -> Any:
@@ -347,6 +409,10 @@ class ExperimentSerializer(serializers.ModelSerializer):  # type: ignore[type-ar
             raise serializers.ValidationError(
                 {"metrics": "Cannot change the metrics of an existing experiment."}
             )
+        if self.instance is None and "experiment_rollout" not in attrs:
+            raise serializers.ValidationError(
+                {"experiment_rollout": "This field is required."}
+            )
         if self.instance is not None and "experiment_rollout" in attrs:
             raise serializers.ValidationError(
                 {
@@ -368,7 +434,7 @@ class ExperimentSerializer(serializers.ModelSerializer):  # type: ignore[type-ar
 
     def create(self, validated_data: dict[str, Any]) -> Experiment:
         metrics: list[dict[str, Any]] = validated_data.pop("metrics", [])
-        rollout: dict[str, Any] | None = validated_data.pop("experiment_rollout", None)
+        rollout: dict[str, Any] = validated_data.pop("experiment_rollout")
         with transaction.atomic():
             experiment: Experiment = super().create(validated_data)
             ExperimentMetric.objects.bulk_create(
@@ -379,13 +445,10 @@ class ExperimentSerializer(serializers.ModelSerializer):  # type: ignore[type-ar
                 )
                 for entry in metrics
             )
-            if rollout is not None:
-                apply_experiment_rollout(
-                    experiment,
-                    ExperimentRolloutSerializer.to_spec(
-                        rollout, self.context["request"]
-                    ),
-                )
+            apply_experiment_rollout(
+                experiment,
+                ExperimentRolloutSerializer.to_spec(rollout, self.context["request"]),
+            )
         return experiment
 
 

@@ -17,3 +17,11 @@ lint:
 	$(MAKE) -C api lint
 	$(MAKE) -C docs lint
 	$(MAKE) -C frontend lint
+
+.PHONY: docker-up
+docker-up:
+	docker compose up -d
+
+.PHONY: docker-down
+docker-down:
+	docker compose down

@@ -3,35 +3,15 @@ from typing import Any
 from rest_framework import serializers
 
 from environments.models import Environment, EnvironmentAPIKey, Webhook
-from features.serializers import FeatureStateSerializerFull
 from metadata.serializers import MetadataSerializer, MetadataSerializerMixin
 from organisations.models import Subscription
 from organisations.subscriptions.serializers.mixins import (
     ReadOnlyIfNotValidPlanMixin,
 )
 from projects.models import Project
-from projects.serializers import ProjectListSerializer
 from util.drf_writable_nested.serializers import (
     DeleteBeforeUpdateWritableNestedModelSerializer,
 )
-
-
-class EnvironmentSerializerFull(serializers.ModelSerializer):  # type: ignore[type-arg]
-    feature_states = FeatureStateSerializerFull(many=True)
-    project = ProjectListSerializer()
-
-    class Meta:
-        model = Environment
-        fields = (
-            "id",
-            "name",
-            "feature_states",
-            "project",
-            "api_key",
-            "minimum_change_request_approvals",
-            "allow_client_traits",
-            "is_creating",
-        )
 
 
 class EnvironmentSerializerLight(serializers.ModelSerializer[Environment]):
@@ -189,6 +169,12 @@ class WebhookSerializer(serializers.ModelSerializer):  # type: ignore[type-arg]
         model = Webhook
         fields = ("id", "url", "enabled", "created_at", "updated_at", "secret")
         read_only_fields = ("id", "created_at", "updated_at")
+
+    def to_representation(self, instance: Webhook) -> dict[str, Any]:
+        representation: dict[str, Any] = super().to_representation(instance)
+        if not self.context.get("can_view_secrets"):
+            representation.pop("secret", None)
+        return representation
 
 
 class EnvironmentAPIKeySerializer(serializers.ModelSerializer):  # type: ignore[type-arg]

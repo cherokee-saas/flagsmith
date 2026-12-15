@@ -1,12 +1,21 @@
 from abc import abstractmethod
 from datetime import timedelta
+from typing import Any
 
+import structlog
 from django.db.models import Q, QuerySet
 from django.utils import timezone
 from django.utils.decorators import method_decorator
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+)
 from rest_framework import mixins, viewsets
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
+from rest_framework.response import Response
 
 from app.pagination import CustomPagination
 from audit.models import AuditLog
@@ -19,7 +28,13 @@ from audit.serializers import (
     AuditLogRetrieveSerializer,
     AuditLogsQueryParamSerializer,
 )
+from core.exceptions import StatementTimeoutError
 from organisations.models import Organisation, OrganisationRole
+from util.db import with_statement_timeout
+
+logger = structlog.get_logger("audit")
+
+SEARCH_STATEMENT_TIMEOUT_MS = 3000
 
 
 @method_decorator(
@@ -33,6 +48,26 @@ class _BaseAuditLogViewSet(
 ):
     pagination_class = CustomPagination
 
+    def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        if not request.GET.get("search"):
+            return super().list(request, *args, **kwargs)
+
+        # Text search scans every audit log row in scope, so a few searches
+        # on a large audit log can use all the database CPU.
+        try:
+            with with_statement_timeout(
+                SEARCH_STATEMENT_TIMEOUT_MS, using=AuditLog.objects.db
+            ):
+                return super().list(request, *args, **kwargs)
+        except StatementTimeoutError:
+            logger.warning(
+                "search.timed_out",
+                organisation__id=self.kwargs.get("organisation_pk")
+                or request.GET.get("organisation"),
+                project__id=self.kwargs.get("project_pk") or request.GET.get("project"),
+            )
+            raise
+
     def get_queryset(self) -> QuerySet[AuditLog]:
         if getattr(self, "swagger_fake_view", False):
             return AuditLog.objects.none()  # type: ignore[no-any-return]
@@ -42,11 +77,17 @@ class _BaseAuditLogViewSet(
         serializer = AuditLogsQueryParamSerializer(data=self.request.GET)
         serializer.is_valid(raise_exception=True)
 
+        if (is_org_level := serializer.data.get("is_organisation_level")) is not None:
+            q = q & Q(organisation__isnull=not is_org_level)
+        if organisation_id := serializer.data.get("organisation"):
+            directly_related = Q(organisation__id=organisation_id)
+            indirectly_related = Q(project__organisation__id=organisation_id)
+            q = q & (directly_related | indirectly_related)
         if project_id := serializer.data.get("project"):
             q = q & Q(project__id=project_id)
         if environment_ids := serializer.data.get("environments"):
             q = q & Q(environment__id__in=environment_ids)
-        if is_system_event := serializer.data.get("is_system_event") is not None:
+        if (is_system_event := serializer.data.get("is_system_event")) is not None:
             q = q & Q(is_system_event=is_system_event)
 
         search = serializer.data.get("search")
@@ -54,7 +95,7 @@ class _BaseAuditLogViewSet(
             q = q & Q(log__icontains=search)
 
         queryset = AuditLog.objects.filter(q).select_related(
-            "project", "environment", "author"
+            "organisation", "project", "environment", "author"
         )
 
         return self._apply_visibility_limits(queryset)
@@ -92,11 +133,17 @@ class _BaseAuditLogViewSet(
 
 class AllAuditLogViewSet(_BaseAuditLogViewSet):
     def _get_base_filters(self) -> Q:
-        return Q(
+        directly_related = Q(
+            organisation__userorganisation__user=self.request.user,
+            organisation__userorganisation__role=OrganisationRole.ADMIN,
+            organisation__userorganisation__is_active=True,
+        )
+        indirectly_related = Q(
             project__organisation__userorganisation__user=self.request.user,
             project__organisation__userorganisation__role=OrganisationRole.ADMIN,
             project__organisation__userorganisation__is_active=True,
         )
+        return directly_related | indirectly_related
 
     def _get_organisation(self) -> Organisation | None:
         """
@@ -116,11 +163,37 @@ class AllAuditLogViewSet(_BaseAuditLogViewSet):
         )
 
 
+@extend_schema(
+    parameters=[
+        OpenApiParameter("organisation_pk", OpenApiTypes.INT, OpenApiParameter.PATH),
+    ],
+)
+@extend_schema_view(
+    list=extend_schema(
+        tags=["mcp", "Audit"],
+        operation_id="list_organization_audit_logs",
+        description=(
+            "Retrieves audit log entries for the organisation and its projects, "
+            "newest first. Requires organisation admin."
+        ),
+    ),
+    retrieve=extend_schema(
+        tags=["mcp", "Audit"],
+        operation_id="get_organization_audit_log",
+        description=(
+            "Retrieves an organisation audit log entry, including the fields "
+            "that changed and their old and new values."
+        ),
+    ),
+)
 class OrganisationAuditLogViewSet(_BaseAuditLogViewSet):
     permission_classes = [IsAuthenticated, OrganisationAuditLogPermissions]
 
     def _get_base_filters(self) -> Q:
-        return Q(project__organisation__id=self.kwargs["organisation_pk"])
+        organisation_id = self.kwargs["organisation_pk"]
+        directly_related = Q(organisation__id=organisation_id)
+        indirectly_related = Q(project__organisation__id=organisation_id)
+        return directly_related | indirectly_related
 
     def _get_organisation(self) -> Organisation | None:
         return (  # type: ignore[no-any-return]
@@ -132,6 +205,29 @@ class OrganisationAuditLogViewSet(_BaseAuditLogViewSet):
         )
 
 
+@extend_schema(
+    parameters=[
+        OpenApiParameter("project_pk", OpenApiTypes.INT, OpenApiParameter.PATH),
+    ],
+)
+@extend_schema_view(
+    list=extend_schema(
+        tags=["mcp", "Audit"],
+        operation_id="list_project_audit_logs",
+        description=(
+            "Retrieves audit log entries for the project, newest first. "
+            "Requires the View audit log project permission."
+        ),
+    ),
+    retrieve=extend_schema(
+        tags=["mcp", "Audit"],
+        operation_id="get_project_audit_log",
+        description=(
+            "Retrieves a project audit log entry, including the fields that "
+            "changed and their old and new values."
+        ),
+    ),
+)
 class ProjectAuditLogViewSet(_BaseAuditLogViewSet):
     permission_classes = [IsAuthenticated, ProjectAuditLogPermissions]
 

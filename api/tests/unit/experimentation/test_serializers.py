@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 
 from environments.models import Environment
@@ -58,10 +60,21 @@ def test_create__soft_deleted_exists__creates_new_record(
     assert connection.name == f"Flagsmith Warehouse - {environment.name}"
 
 
-def test_create__valid_data__name_uses_warehouse_type_label(
+@pytest.mark.parametrize(
+    "environment_name, expected_name",
+    [
+        ("Production", "Flagsmith Warehouse - Production"),
+        ("e" * 300, f"Flagsmith Warehouse - {'e' * 233}"),
+    ],
+    ids=["short", "truncated-to-max-length"],
+)
+def test_create__environment_name__name_uses_warehouse_type_label(
     environment: Environment,
+    environment_name: str,
+    expected_name: str,
 ) -> None:
     # Given
+    environment.name = environment_name
     serializer = WarehouseConnectionSerializer(
         data={"warehouse_type": "flagsmith"},
     )
@@ -71,19 +84,20 @@ def test_create__valid_data__name_uses_warehouse_type_label(
     connection = serializer.save(environment=environment)
 
     # Then
-    assert connection.name.startswith("Flagsmith Warehouse")
-    assert environment.name in connection.name
+    assert connection.name == expected_name
 
 
 def test_create__snowflake_minimal_config__applies_defaults(
     environment: Environment,
+    snowflake_private_key_pem: str,
 ) -> None:
     # Given
     serializer = WarehouseConnectionSerializer(
         data={
             "warehouse_type": "snowflake",
             "name": "My Snowflake",
-            "config": {"account_identifier": "xy12345.us-east-1"},
+            "config": {"account_identifier": "acme-prod"},
+            "credentials": {"private_key": snowflake_private_key_pem},
         },
     )
     serializer.is_valid(raise_exception=True)
@@ -92,16 +106,30 @@ def test_create__snowflake_minimal_config__applies_defaults(
     connection = serializer.save(environment=environment)
 
     # Then
-    assert connection.config["account_identifier"] == "xy12345.us-east-1"
-    assert connection.config["warehouse"] == "COMPUTE_WH"
-    assert connection.config["database"] == "FLAGSMITH"
-    assert connection.config["schema"] == "ANALYTICS"
-    assert connection.config["role"] == "FLAGSMITH_LOADER"
-    assert connection.config["user"] == "FLAGSMITH_SERVICE"
+    assert connection.config == {
+        "account_identifier": "ACME-PROD",
+        "warehouse": "FLAGSMITH_WH",
+        "database": "FLAGSMITH",
+        "schema": "FLAGSMITH_EXP",
+        "role": "FLAGSMITH_ROLE",
+        "user": "FLAGSMITH_SERVICE",
+    }
+    assert connection.credentials == {"private_key": snowflake_private_key_pem.strip()}
 
 
-def test_create__snowflake_missing_account_identifier__raises_validation_error(
+@pytest.mark.parametrize(
+    "with_private_key, expected_errors",
+    [
+        (False, {"credentials": {"private_key": "This field is required."}}),
+        (True, {"config": {"account_identifier": "This field is required."}}),
+    ],
+    ids=["missing-private-key", "missing-account-identifier"],
+)
+def test_create__snowflake_incomplete__raises_validation_error(
     environment: Environment,
+    snowflake_private_key_pem: str,
+    with_private_key: bool,
+    expected_errors: dict[str, object],
 ) -> None:
     # Given
     serializer = WarehouseConnectionSerializer(
@@ -109,12 +137,18 @@ def test_create__snowflake_missing_account_identifier__raises_validation_error(
             "warehouse_type": "snowflake",
             "name": "Bad Snowflake",
             "config": {"warehouse": "MY_WH"},
+            "credentials": (
+                {"private_key": snowflake_private_key_pem} if with_private_key else {}
+            ),
         },
     )
 
-    # When / Then
-    assert not serializer.is_valid()
-    assert "config" in serializer.errors
+    # When
+    is_valid = serializer.is_valid()
+
+    # Then
+    assert not is_valid
+    assert serializer.errors == expected_errors
 
 
 def test_create__flagsmith_with_config__raises_validation_error(
@@ -143,6 +177,7 @@ def test_warehouse_serializer__event_stats_attached__serializes_counts() -> None
     connection.event_stats = WarehouseEventStats(
         total_events_received=7,
         unique_events_count=2,
+        last_event_at=datetime(2026, 10, 12, 13, 23, 52, tzinfo=timezone.utc),
     )
 
     # When
@@ -151,3 +186,22 @@ def test_warehouse_serializer__event_stats_attached__serializes_counts() -> None
     # Then
     assert data["total_events_received"] == 7
     assert data["unique_events_count"] == 2
+    assert data["last_event_received_at"] == datetime(
+        2026, 10, 12, 13, 23, 52, tzinfo=timezone.utc
+    )
+
+
+def test_create__flagsmith_with_credentials__raises_type_neutral_error() -> None:
+    # Given
+    serializer = WarehouseConnectionSerializer(
+        data={"warehouse_type": "flagsmith", "credentials": {"password": "x"}},
+    )
+
+    # When
+    is_valid = serializer.is_valid()
+
+    # Then
+    assert not is_valid
+    assert serializer.errors == {
+        "credentials": ["This warehouse type does not accept credentials."]
+    }

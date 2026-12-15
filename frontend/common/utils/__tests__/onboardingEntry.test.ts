@@ -1,13 +1,14 @@
 import flagsmith from '@flagsmith/flagsmith'
 import {
+  clearOnboardingEntry,
   decideOnboardingEntry,
   getStoredOnboardingTargetingKey,
   getStoredOnboardingVariant,
   persistOnboardingEntry,
+  shouldDecideOnboardingEntry,
 } from 'common/utils/onboardingEntry'
 
 jest.mock('@flagsmith/flagsmith', () => ({
-  getContext: jest.fn(),
   getExperimentFlag: jest.fn(),
   identify: jest.fn(),
 }))
@@ -19,32 +20,30 @@ jest.mock('common/safeLocalStorage', () => ({
   storageSet: (key: string, value: string) => storage.set(key, value),
 }))
 
-const mockFlagsmith = flagsmith as jest.Mocked<typeof flagsmith>
+const mockFlagsmith = jest.mocked(flagsmith)
 
 describe('decideOnboardingEntry', () => {
   beforeEach(() => {
     storage.clear()
     jest.resetAllMocks()
-    mockFlagsmith.identify.mockResolvedValue(undefined as any)
-    mockFlagsmith.getContext.mockReturnValue({
-      identity: { identifier: 'anon-123' },
-    } as any)
+    mockFlagsmith.identify.mockResolvedValue(undefined)
   })
 
   it('returns the decision without persisting anything', async () => {
     // Given
     mockFlagsmith.getExperimentFlag.mockReturnValue({
       enabled: true,
+      value: null,
       variant: 'single_page',
-    } as any)
+    })
 
     // When
-    const decision = await decideOnboardingEntry()
+    const decision = await decideOnboardingEntry(42, 'jane@example.com')
 
     // Then
     // A decision losing the caller's timeout race must leave no trace.
     expect(decision).toEqual({
-      targetingKey: 'anon-123',
+      targetingKey: 'onboarding.42',
       variant: 'single_page',
     })
     expect(getStoredOnboardingVariant()).toBeNull()
@@ -55,10 +54,11 @@ describe('decideOnboardingEntry', () => {
     // Given
     mockFlagsmith.getExperimentFlag.mockReturnValue({
       enabled: false,
-    } as any)
+      value: null,
+    })
 
     // When
-    const decision = await decideOnboardingEntry()
+    const decision = await decideOnboardingEntry(42)
 
     // Then
     expect(decision.variant).toBe('control')
@@ -82,17 +82,32 @@ describe('persistOnboardingEntry', () => {
     expect(getStoredOnboardingVariant()).toBe('single_page')
     expect(getStoredOnboardingTargetingKey()).toBe('anon-123')
   })
+})
 
-  it('downgrades a non-control variant without an identifier to control', () => {
+describe('shouldDecideOnboardingEntry', () => {
+  it.each`
+    user                                | expected
+    ${{}}                               | ${true}
+    ${{ sign_up_type: null }}           | ${true}
+    ${{ sign_up_type: '' }}             | ${true}
+    ${{ sign_up_type: 'NO_INVITE' }}    | ${true}
+    ${{ sign_up_type: 'INVITE_EMAIL' }} | ${false}
+    ${{ sign_up_type: 'INVITE_LINK' }}  | ${false}
+  `('$user decides: $expected', ({ expected, user }) => {
+    expect(shouldDecideOnboardingEntry(user)).toBe(expected)
+  })
+})
+
+describe('clearOnboardingEntry', () => {
+  it('removes the stored variant and targeting key', () => {
+    // Given
+    persistOnboardingEntry({ targetingKey: 'anon-1', variant: 'single_page' })
+
     // When
-    const variant = persistOnboardingEntry({
-      targetingKey: null,
-      variant: 'single_page',
-    })
+    clearOnboardingEntry()
 
     // Then
-    expect(variant).toBe('control')
-    expect(getStoredOnboardingVariant()).toBe('control')
+    expect(getStoredOnboardingVariant()).toBeNull()
     expect(getStoredOnboardingTargetingKey()).toBeNull()
   })
 })

@@ -1,10 +1,12 @@
-import React, { FC, useEffect, useState } from 'react'
+import React, { FC, useEffect, useMemo, useRef, useState } from 'react'
 import { useHistory } from 'react-router-dom'
 import Button from 'components/base/forms/Button'
 import Icon from 'components/icons/Icon'
 import OnboardingHeader from 'components/pages/onboarding/OnboardingHeader'
 import ThemeToggle from 'components/ThemeToggle'
-import OnboardingConnectPanel from 'components/pages/onboarding/OnboardingConnectPanel'
+import OnboardingConnectPanel, {
+  ConnectTab,
+} from 'components/pages/onboarding/OnboardingConnectPanel'
 import OnboardingTerminal from 'components/pages/onboarding/OnboardingTerminal'
 import OnboardingFlagsTable from 'components/pages/onboarding/OnboardingFlagsTable'
 import OnboardingNextSteps, {
@@ -21,9 +23,12 @@ import { useGetProfileQuery } from 'common/services/useProfile'
 import API from 'project/api'
 import Constants from 'common/constants'
 import { isPendingAuthorisation } from 'common/utils/pendingAuthorisation'
+import { skippedExtra } from 'components/pages/onboarding/hooks/onboardingEvents'
 import './OnboardingFlow.scss'
 
 type OnboardingSnippet = 'install' | 'wire'
+type OnboardingEvent = { category: string; event: string }
+type TrackExtra = Record<string, string | number | boolean | null>
 
 // The single-page onboarding flow, rendered at /getting-started when
 // onboarding_quickstart_flow is on (see GettingStartedGate).
@@ -63,13 +68,6 @@ const OnboardingFlow: FC = () => {
     }
   }, [status, history])
 
-  // Chromeless flow, so it owns its only exit.
-  const skipToApp = () =>
-    history.push(
-      organisationId !== null
-        ? `/organisation/${organisationId}/projects`
-        : '/',
-    )
   // Inline renames are optimistic, reverting on failure. featureName drives the
   // snippets, so it defaults to the bootstrapped flag.
   const [renamedOrganisation, setRenamedOrganisation] = useState<string | null>(
@@ -92,6 +90,7 @@ const OnboardingFlow: FC = () => {
   // Session-only: a reload resets the checklist. Fine for onboarding.
   const [installCopied, setInstallCopied] = useState(false)
   const [snippetCopied, setSnippetCopied] = useState(false)
+  const [promptCopied, setPromptCopied] = useState(false)
   const {
     enabled: flagEnabled,
     flagId,
@@ -166,18 +165,26 @@ const OnboardingFlow: FC = () => {
     history.push(`${base}/features?feature=${flagId}&tab=${tab}`)
   }
 
-  const diagnosticIds = {
-    environment_id: environment?.id,
-    organisation_id: organisationId,
-    project_id: projectId,
-  }
+  const environmentId = environment?.id
+  // Memoised so the connection effect below doesn't re-run every render.
+  const diagnosticIds = useMemo(
+    () => ({
+      environment_id: environmentId,
+      organisation_id: organisationId,
+      project_id: projectId,
+    }),
+    [environmentId, organisationId, projectId],
+  )
 
   // Off, rollout deep-links to the overrides tab like every other next step.
   // Read on click rather than on render: hasFeature counts an evaluation, and
   // this page re-renders on every connection poll.
-  const goToNextStep = (step: OnboardingNextStep) =>
-    step === 'rollout' &&
-    Utils.getFlagsmithHasFeature('onboarding_rollout_quest')
+  const track = (event: OnboardingEvent, extra: TrackExtra = {}) =>
+    API.trackEvent({ ...event, extra: { ...diagnosticIds, ...extra } })
+  const goToNextStep = (step: OnboardingNextStep) => {
+    track(Constants.events.ONBOARDING_NEXT_STEP_SELECTED, { step })
+    return step === 'rollout' &&
+      Utils.getFlagsmithHasFeature('onboarding_rollout_quest')
       ? openRolloutQuest({
           diagnosticIds,
           featureName,
@@ -185,34 +192,82 @@ const OnboardingFlow: FC = () => {
           who: { email: profile?.email, organisation: organisationDisplayName },
         })
       : goToFlagConfig(step)
-  const trackSnippetCopied = (snippet: OnboardingSnippet) =>
-    API.trackEvent({
-      ...Constants.events.ONBOARDING_SNIPPET_COPIED,
-      extra: { ...diagnosticIds, snippet },
-    })
-  const handleCopyInstall = () => {
-    trackSnippetCopied('install')
+  }
+  // Skip timing counts from when the page is usable, not from mount.
+  const readyAt = useRef<number | null>(null)
+  useEffect(() => {
+    if (status === 'ready' && readyAt.current === null) {
+      readyAt.current = performance.now()
+    }
+  }, [status])
+  // Chromeless flow, so it owns its only exit.
+  const skipToApp = () => {
+    track(
+      Constants.events.ONBOARDING_SKIPPED,
+      skippedExtra(
+        {
+          connected: connection.status === 'connected',
+          installCopied,
+          promptCopied,
+          snippetCopied,
+        },
+        readyAt.current,
+        performance.now(),
+      ),
+    )
+    history.push(
+      organisationId !== null
+        ? `/organisation/${organisationId}/projects`
+        : '/',
+    )
+  }
+  const trackSnippetCopied = (snippet: OnboardingSnippet, sdk: string) =>
+    track(Constants.events.ONBOARDING_SNIPPET_COPIED, { sdk, snippet })
+  const handleCopyInstall = (sdk: string) => {
+    trackSnippetCopied('install', sdk)
     setInstallCopied(true)
   }
-  const handleCopyWire = () => {
-    trackSnippetCopied('wire')
+  const handleCopyWire = (sdk: string) => {
+    trackSnippetCopied('wire', sdk)
     setSnippetCopied(true)
   }
-  const handleCopyPrompt = () =>
+  const handleCopyPrompt = () => {
+    track(Constants.events.ONBOARDING_AI_CONNECT)
+    setPromptCopied(true)
+  }
+  const handleSelectSdk = (sdk: string) =>
+    track(Constants.events.ONBOARDING_SDK_SELECTED, { sdk })
+  const handleSelectTab = (tab: ConnectTab) =>
+    track(Constants.events.ONBOARDING_CONNECT_TAB_SELECTED, { tab })
+  const trackedConnection = useRef(false)
+  useEffect(() => {
+    if (connection.status !== 'connected' || trackedConnection.current) return
+    trackedConnection.current = true
     API.trackEvent({
-      ...Constants.events.ONBOARDING_AI_CONNECT,
-      extra: diagnosticIds,
+      ...Constants.events.ONBOARDING_SDK_CONNECTED,
+      extra: {
+        ...diagnosticIds,
+        connected_on_page: connection.connectedOnPage,
+        sdk: connection.sdkLabel,
+      },
     })
+  }, [connection, diagnosticIds])
+
   const handleToggleFlag = async (enabled: boolean) => {
-    if (await toggleFlag(enabled)) {
-      API.trackEvent({
-        ...Constants.events.ONBOARDING_FLAG_TOGGLED,
-        extra: { ...diagnosticIds, enabled },
-      })
-    }
+    const result = await toggleFlag(enabled)
+    if (result === 'skipped') return
+    track(
+      result === 'toggled'
+        ? Constants.events.ONBOARDING_FLAG_TOGGLED
+        : Constants.events.ONBOARDING_FLAG_TOGGLE_FAILED,
+      { enabled },
+    )
   }
 
-  if (status === 'creating' || leavingForConsent) {
+  // The page shows while setup runs; only the key and flag wait for it.
+  const loading = status === 'creating'
+
+  if (leavingForConsent) {
     return (
       <div className='onboarding-flow mx-auto text-center'>
         <Loader />
@@ -239,6 +294,7 @@ const OnboardingFlow: FC = () => {
         <ThemeToggle />
       </div>
       <OnboardingHeader
+        loading={loading}
         organisationName={organisationDisplayName}
         projectName={projectDisplayName}
         featureName={featureName}
@@ -248,11 +304,14 @@ const OnboardingFlow: FC = () => {
         onRenameFeature={renameFeature}
       />
       <OnboardingConnectPanel
+        loading={loading}
         environmentKey={environmentKey}
         featureName={featureName}
         onCopyInstall={handleCopyInstall}
         onCopyWire={handleCopyWire}
         onCopyPrompt={handleCopyPrompt}
+        onSelectSdk={handleSelectSdk}
+        onSelectTab={handleSelectTab}
       />
       <OnboardingTerminal
         featureName={featureName}
@@ -262,6 +321,7 @@ const OnboardingFlow: FC = () => {
         sdkLabel={connection.sdkLabel}
       />
       <OnboardingFlagsTable
+        loading={loading}
         status={connection.status === 'connected' ? 'connected' : 'waiting'}
         flags={[
           {
@@ -280,7 +340,7 @@ const OnboardingFlow: FC = () => {
         onSelect={goToNextStep}
       />
       <div className='d-flex justify-content-end'>
-        <Button theme='text' onClick={skipToApp}>
+        <Button theme='text' disabled={loading} onClick={skipToApp}>
           <span className='d-inline-flex align-items-center gap-1'>
             Skip onboarding, I’m a pro
             <Icon name='arrow-right' width={14} />

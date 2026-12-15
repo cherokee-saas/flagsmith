@@ -38,6 +38,10 @@
             "essential": true,
             "environment": [
                 {
+                    "name": "EXPERIMENTATION_ENABLED",
+                    "value": "true"
+                },
+                {
                     "name": "AWS_REGION",
                     "value": "eu-west-2"
                 },
@@ -75,7 +79,7 @@
                 },
                 {
                     "name": "ENABLE_EMAIL_ACTIVATION",
-                    "value": "False"
+                    "value": "True"
                 },
                 {
                     "name": "ENABLE_TELEMETRY",
@@ -100,6 +104,10 @@
                 {
                     "name": "GITHUB_CLIENT_ID",
                     "value": "cd16a9c1574074756876"
+                },
+                {
+                    "name": "GOOGLE_OAUTH_CLIENT_ID",
+                    "value": "232959427810-br6ltnrgouktp0ngsbs04o14ueb9rch0.apps.googleusercontent.com"
                 },
                 {
                     "name": "GUNICORN_WORKERS",
@@ -190,6 +198,10 @@
                     "value": "300"
                 },
                 {
+                    "name": "ENABLE_API_USAGE_ALERTING",
+                    "value": "True"
+                },
+                {
                     "name": "INFLUXDB_ORG",
                     "value": "ben.rometsch@bullet-train.io"
                 },
@@ -236,14 +248,6 @@
                 {
                     "name": "FLAGSMITH_FRONTEND_URL",
                     "value": "https://staging.flagsmith.com"
-                },
-                {
-                    "name": "INGESTION_REDIS_URL",
-                    "value": "rediss://serverless-redis-cache-7u3xil.serverless.euw2.cache.amazonaws.com:6379"
-                },
-                {
-                    "name": "INGESTION_FIREHOSE_DELIVERY_ROLE_ARN",
-                    "value": "arn:aws:iam::302456015006:role/experiment-events-firehose-delivery-external-warehouse"
                 }
             ],
             "secrets": [
@@ -261,7 +265,7 @@
                 },
                 {
                     "name": "WAREHOUSE_CREDENTIALS_SECRET",
-                    "valueFrom": "arn:aws:secretsmanager:eu-west-2:302456015006:secret:ECS-API-heAdoB:DJANGO_SECRET_KEY::"
+                    "valueFrom": "arn:aws:secretsmanager:eu-west-2:302456015006:secret:warehouse-credentials-secret-366a072-fN3Q4B"
                 },
                 {
                     "name": "E2E_TEST_AUTH_TOKEN",

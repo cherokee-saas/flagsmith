@@ -25,6 +25,7 @@ from corsheaders.defaults import default_headers  # type: ignore[import-untyped]
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
 from environs import Env
+from psycopg2.extensions import ISOLATION_LEVEL_READ_COMMITTED
 from task_processor.task_run_method import TaskRunMethod
 
 from app.utils import get_numbered_env_vars_with_prefix
@@ -74,6 +75,8 @@ USE_X_FORWARDED_HOST = env.bool("USE_X_FORWARDED_HOST", default=False)
 
 CSRF_TRUSTED_ORIGINS: list[str] = env.list("DJANGO_CSRF_TRUSTED_ORIGINS", default=[])
 
+SSRF_ALLOWED_HOSTS: list[str] = env.list("SSRF_ALLOWED_HOSTS", default=[])
+
 INTERNAL_IPS = ["127.0.0.1"]
 
 # Application definition
@@ -115,6 +118,7 @@ INSTALLED_APPS = [
     "environments.identities",
     "environments.identities.traits",
     "features",
+    "features.dependencies",
     "features.feature_external_resources",
     "features.feature_health",
     "features.import_export",
@@ -204,6 +208,10 @@ if "DATABASE_URL" in os.environ:
             conn_health_checks=DJANGO_DB_CONN_HEALTH_CHECKS,
         ),
     }
+    if DATABASES["default"]["ENGINE"] == "django.db.backends.postgresql":
+        DATABASES["default"].setdefault("OPTIONS", {}).setdefault(
+            "isolation_level", ISOLATION_LEVEL_READ_COMMITTED
+        )
     FLAGSMITH_MIGRATE_DATABASES.append("default")
     FLAGSMITH_WAIT_FOR_MIGRATIONS_DATABASES.append("default")
     REPLICA_DATABASE_URLS_DELIMITER = env("REPLICA_DATABASE_URLS_DELIMITER", ",")
@@ -277,6 +285,7 @@ elif "DJANGO_DB_NAME" in os.environ:
             "PORT": os.environ["DJANGO_DB_PORT"],
             "CONN_MAX_AGE": DJANGO_DB_CONN_MAX_AGE,
             "CONN_HEALTH_CHECKS": DJANGO_DB_CONN_HEALTH_CHECKS,
+            "OPTIONS": {"isolation_level": ISOLATION_LEVEL_READ_COMMITTED},
         },
     }
     FLAGSMITH_MIGRATE_DATABASES.append("default")
@@ -348,6 +357,7 @@ TRUST_RELATIONSHIP_ACCESS_TOKEN_LIFETIME_SECONDS = env.int(
     "TRUST_RELATIONSHIP_ACCESS_TOKEN_LIFETIME_SECONDS", default=3600
 )
 SIGNUP_THROTTLE_RATE = env("SIGNUP_THROTTLE_RATE", "10000/min")
+RESEND_ACTIVATION_THROTTLE_RATE = env("RESEND_ACTIVATION_THROTTLE_RATE", "5/min")
 USER_THROTTLE_RATE = env("USER_THROTTLE_RATE", default=None)
 MASTER_API_KEY_THROTTLE_RATE = env("MASTER_API_KEY_THROTTLE_RATE", default=None)
 DEFAULT_THROTTLE_CLASSES = env.list("DEFAULT_THROTTLE_CLASSES", subcast=str, default=[])
@@ -362,6 +372,10 @@ REST_FRAMEWORK = {
     ),
     "PAGE_SIZE": 10,
     "UNICODE_JSON": False,
+    # DRF 3.18 returns `many=True` serializer errors as index-keyed dicts.
+    # Keep the pre-3.18 list format to avoid breaking API clients.
+    # TODO: Migrate to the dict format before DRF 3.20 removes this setting.
+    "LIST_SERIALIZER_ERRORS_AS_DICT": False,
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "DEFAULT_THROTTLE_CLASSES": DEFAULT_THROTTLE_CLASSES,
     "DEFAULT_THROTTLE_RATES": {
@@ -369,11 +383,14 @@ REST_FRAMEWORK = {
         "dcr_register": DCR_THROTTLE_RATE,
         "oidc_token_exchange": OIDC_TOKEN_EXCHANGE_THROTTLE_RATE,
         "signup": SIGNUP_THROTTLE_RATE,
+        "resend_activation": RESEND_ACTIVATION_THROTTLE_RATE,
         "master_api_key": MASTER_API_KEY_THROTTLE_RATE,
         "mfa_code": "5/min",
         "invite": "10/min",
         "user": USER_THROTTLE_RATE,
         "influx_query": "5/min",
+        "hubspot_chat_token": "10/min",
+        "usage_data": "30/min",
         "warehouse_connection_write": "10/min",
         "warehouse_connection_read": "60/min",
     },
@@ -385,8 +402,8 @@ REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "api.openapi.AutoSchema",
 }
 MIDDLEWARE = [
+    "common.core.request_context.RequestContextMiddleware",  # Must come first!
     "common.core.middleware.APIResponseVersionHeaderMiddleware",
-    "common.gunicorn.middleware.RouteLoggerMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -397,7 +414,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "simple_history.middleware.HistoryRequestMiddleware",
-    "telemetry.middleware.MCPUsageLoggerMiddleware",  # Must come last!
+    "telemetry.middleware.ClientUsageLoggerMiddleware",  # Must come last!
 ]
 
 ADD_NEVER_CACHE_HEADERS = env.bool("ADD_NEVER_CACHE_HEADERS", True)
@@ -555,11 +572,6 @@ PROJECT_NAME = env("PROJECT_NAME", default="Default Project")
 
 AUTH_USER_MODEL = "users.FFAdminUser"
 
-ACCOUNT_USERNAME_REQUIRED = False
-ACCOUNT_EMAIL_REQUIRED = True
-ACCOUNT_AUTHENTICATION_METHOD = "email"
-ACCOUNT_EMAIL_VERIFICATION = "none"  # TODO: configure email verification
-
 # Set up Email
 SENDGRID_API_KEY = env("SENDGRID_API_KEY", default=None)
 
@@ -613,6 +625,7 @@ SPECTACULAR_SETTINGS = {
         "WarehouseConnectionStatusEnum": (
             "experimentation.models.WarehouseConnectionStatus.choices"
         ),
+        "SegmentManagedByEnum": "segments.models.SegmentManagedBy.choices",
     },
     "COMPONENT_NO_READ_ONLY_REQUIRED": True,
 }
@@ -648,6 +661,8 @@ E2E_NON_ADMIN_USER_WITH_A_ROLE = (
     f"e2e_non_admin_user_with_a_role@{E2E_TEST_EMAIL_DOMAIN}"
 )
 E2E_SEPARATE_TEST_USER = f"e2e_separate_test_user@{E2E_TEST_EMAIL_DOMAIN}"
+# New user for the onboarding E2E test that reloads before the organisation exists
+E2E_ONBOARDING_RELOAD_USER = f"e2e_onboarding_reload_user@{E2E_TEST_EMAIL_DOMAIN}"
 # User on a Free-plan organisation, used by the Billing tab E2E tests
 # that need to exercise the "no active subscription" payment flow.
 E2E_BILLING_USER = f"e2e_billing_user@{E2E_TEST_EMAIL_DOMAIN}"
@@ -821,14 +836,6 @@ REDIS_CLUSTER_READ_FROM_REPLICAS = env.bool(
     "REDIS_CLUSTER_READ_FROM_REPLICAS", default=True
 )
 
-# Redis Cluster URL used to communicate with the event ingestion server.
-INGESTION_REDIS_URL = env.str("INGESTION_REDIS_URL", default="")
-
-# ARN of the IAM role Firehose assumes to deliver experiment events to S3.
-INGESTION_FIREHOSE_DELIVERY_ROLE_ARN = env.str(
-    "INGESTION_FIREHOSE_DELIVERY_ROLE_ARN", default=""
-)
-
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
@@ -942,6 +949,7 @@ DJOSER = {
     "SEND_CONFIRMATION_EMAIL": False,
     "SERIALIZERS": {
         "token": "custom_auth.serializers.CustomTokenSerializer",
+        "token_create": "custom_auth.serializers.CustomTokenCreateSerializer",
         "user_create": "custom_auth.serializers.CustomUserCreateSerializer",
         "user_delete": "custom_auth.serializers.CustomUserDelete",
         "current_user": "users.serializers.CustomCurrentUserSerializer",
@@ -951,6 +959,7 @@ DJOSER = {
         "confirmation": "users.emails.ConfirmationEmail",
     },
     "SET_PASSWORD_RETYPE": True,
+    "LOGOUT_ON_PASSWORD_CHANGE": True,
     "PASSWORD_RESET_CONFIRM_RETYPE": True,
     "HIDE_USERS": True,
     "PERMISSIONS": {
@@ -995,11 +1004,14 @@ OAUTH2_PROVIDER = {
         "authorization_code",
         "refresh_token",
     ],
+    "RESOURCE_SERVER_TOKEN_RESOURCE_VALIDATOR": None,
 }
 
 # Github OAuth credentials
 GITHUB_CLIENT_ID = env.str("GITHUB_CLIENT_ID", default="")
 GITHUB_CLIENT_SECRET = env.str("GITHUB_CLIENT_SECRET", default="")
+
+GOOGLE_OAUTH_CLIENT_ID = env.str("GOOGLE_OAUTH_CLIENT_ID", default="")
 
 # Allow the configuration of registration via OAuth
 ALLOW_REGISTRATION_WITHOUT_INVITE = env.bool(
@@ -1160,6 +1172,12 @@ if SCIM_INSTALLED:
         "USER_FILTER_PARSER": "scim.filters.UserFilterQuery",
     }
 
+EDGE_CONTROL_PLANE_INSTALLED = (
+    importlib.util.find_spec("edge_control_plane") is not None
+)
+if EDGE_CONTROL_PLANE_INSTALLED:
+    INSTALLED_APPS.append("edge_control_plane")
+
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 
 # Used to keep edge identities in sync by forwarding the http requests
@@ -1293,8 +1311,6 @@ ENABLE_HUBSPOT_LEAD_TRACKING = env.bool("ENABLE_HUBSPOT_LEAD_TRACKING", False)
 # hubspot without a Flagsmith organisation.
 CREATE_HUBSPOT_LEAD_WITHOUT_ORGANISATION_DELAY_MINUTES = 30
 
-SKIP_MIGRATION_TESTS = env.bool("SKIP_MIGRATION_TESTS", False)
-
 # prevent django-softdelete from performing whole table deletes!
 SOFTDELETE_CASCADE_ALLOW_DELETE_ALL = False
 
@@ -1331,7 +1347,7 @@ FLAGSMITH_ON_FLAGSMITH_FEATURE_EXPORT_TAG_ID = env.int(
 )
 
 # The URL used to install the GitHub integration
-GITHUB_APP_URL = env.int(
+GITHUB_APP_URL = env.str(
     "GITHUB_APP_URL",
     default=None,
 )
@@ -1462,6 +1478,11 @@ WEBHOOK_BACKOFF_RETRIES = env.int("WEBHOOK_BACKOFF_RETRIES", default=3)
 
 
 ENABLE_API_USAGE_ALERTING = env.bool("ENABLE_API_USAGE_ALERTING", default=False)
+API_USAGE_ALERT_CC_RECIPIENT_LIST = env.list(
+    "API_USAGE_ALERT_CC_RECIPIENT_LIST",
+    subcast=str,
+    default=[],
+)
 
 # See DomainAuthMethods in flagsmith-auth-controller repository with auth_controller.models module
 GLOBAL_DOMAIN_AUTH_METHODS = env.dict(
@@ -1536,6 +1557,9 @@ CLICKHOUSE_ENABLED = bool(CLICKHOUSE_URL or CLICKHOUSE_HOST)
 
 CLICKHOUSE_CONNECTION_CLIENT_NAME = "flagsmith-core-api"
 
+# Whether the experimentation infra is deployed.
+EXPERIMENTATION_ENABLED = env.bool("EXPERIMENTATION_ENABLED", default=False)
+
 # DSN for the ClickHouse instance holding ingested experimentation events.
 # TODO: consolidate connection management across the two CH use cases
 #  https://github.com/Flagsmith/flagsmith/issues/8033
@@ -1569,7 +1593,7 @@ DATABASE_ROUTERS.append("app.routers.ReplicaRouter")
 
 if CLICKHOUSE_ENABLED:
     _clickhouse_db: dict[str, Any] = {
-        "ENGINE": "core.db_backends.clickhouse",
+        "ENGINE": "clickhouse_backend.backend",
         "HOST": CLICKHOUSE_HOST,
         "PORT": CLICKHOUSE_PORT,
         "USER": CLICKHOUSE_USER,

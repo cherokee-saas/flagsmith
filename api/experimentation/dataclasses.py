@@ -1,11 +1,15 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from typing import TYPE_CHECKING
 
 from core.dataclasses import AuthorData
 from experimentation.stats import Inference, VariantStats
 from experimentation.types import ExposureGranularity
 from features.feature_states.models import FeatureValueType
-from features.versioning.dataclasses import MultivariateValueChangeSet
+from features.future.types import Variant
+
+if TYPE_CHECKING:
+    from experimentation.models import RolloutDecision
 
 
 @dataclass(frozen=True)
@@ -20,15 +24,22 @@ class RolloutSpec:
     rollout_percentage: float
     feature_state_value: str
     value_type: FeatureValueType
-    multivariate_values: list[MultivariateValueChangeSet]
+    variants: list[Variant]
     author: AuthorData
     audience: AudienceSpec | None = None
+
+
+@dataclass(frozen=True)
+class RolloutDecisionSpec:
+    decision: "RolloutDecision"
+    rollout_variant_id: int | None = None
 
 
 @dataclass(frozen=True)
 class WarehouseEventStats:
     total_events_received: int
     unique_events_count: int
+    last_event_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +72,18 @@ class ExposuresTimeseries:
 class ExposuresSummary:
     excluded_identities: int
     timeseries: ExposuresTimeseries
+
+
+@dataclass(frozen=True)
+class DailyExposedIdentifiers:
+    """Unique identifiers exposed in one environment on one UTC day of a
+    window."""
+
+    environment_key: str
+    day: date
+    identifiers: int
+    # Unique from the window's start to the end of ``day``.
+    identifiers_to_date: int
 
 
 @dataclass(frozen=True)
@@ -125,9 +148,3 @@ class ResultsSummary:
     # totals divide: a bucket's own conversions over its own new identities
     # compares different people and can exceed 100%.
     exposures_timeseries: ExposuresTimeseries
-
-
-@dataclass(frozen=True)
-class IngestionInfrastructure:
-    bucket_name: str
-    stream_name: str

@@ -3,7 +3,6 @@ import get from 'lodash/get'
 import find from 'lodash/find'
 import { matchPath, withRouter } from 'react-router-dom'
 import * as amplitude from '@amplitude/analytics-browser'
-import { plugin as engagementPlugin } from '@amplitude/engagement-browser'
 import { sessionReplayPlugin } from '@amplitude/plugin-session-replay-browser'
 import TwoFactorPrompt from './SimpleTwoFactor/prompt'
 import Maintenance from './Maintenance'
@@ -12,11 +11,8 @@ import AppLoader from './AppLoader'
 import ButterBar from './ButterBar'
 import AccountSettingsPage from './pages/AccountSettingsPage'
 import ProjectStore from 'common/stores/project-store'
-import {
-  decideOnboardingEntry,
-  getStoredOnboardingVariant,
-  persistOnboardingEntry,
-} from 'common/utils/onboardingEntry'
+import { getStoredOnboardingVariant } from 'common/utils/onboardingEntry'
+import { resolveOnboardingEntry } from './pages/onboarding/hooks/resolveOnboardingEntry'
 import { AUTHORISE_PATH } from 'common/utils/pendingAuthorisation'
 import { Provider } from 'react-redux'
 import { getStore } from 'common/store'
@@ -30,7 +26,7 @@ import Announcement from './Announcement'
 import { getBuildVersion } from 'common/services/useBuildVersion'
 import AccountProvider from 'common/providers/AccountProvider'
 import Nav from './navigation/Nav'
-import { isAllowedWhileBlocked } from 'web/routePaths'
+import { isAllowedWhileBlocked, isOrganisationUsage } from 'web/routePaths'
 import 'project/darkMode'
 
 const App = class extends Component {
@@ -87,8 +83,9 @@ const App = class extends Component {
         defaultTracking: true,
         serverZone: 'EU',
       })
-      amplitude.add(engagementPlugin())
       const sessionReplayTracking = sessionReplayPlugin({
+        // Replays would otherwise capture customer data on screen (flag values, segment rules, identities)
+        privacyConfig: { defaultMaskLevel: 'conservative' },
         sampleRate: 0.5,
         serverZone: 'EU',
       })
@@ -158,29 +155,10 @@ const App = class extends Component {
       // New users with no organisation go through the single-page onboarding
       // flow when it's enabled - it creates the organisation itself, so it
       // replaces the legacy /create page. Everyone else still gets /create.
-      // The entry decision is made under a server-assigned anonymous
-      // identity whose identifier later becomes the organisation's
-      // targeting key, so bucketing never diverges from this decision.
-      // Capped at 2s: a degraded flags API falls back to the legacy page
-      // instead of blocking the redirect.
-      Promise.race([
-        AccountStore.getUser()?.isGettingStarted
-          ? decideOnboardingEntry(AccountStore.getUser()?.email).catch(
-              () => null,
-            )
-          : Promise.resolve(null),
-        new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
-      ]).then((decision) => {
-        // Only an accepted decision is persisted: a decision losing the
-        // race must not store its assignment after routing has happened.
-        const variant = decision ? persistOnboardingEntry(decision) : 'control'
-        // Restore the logged-in identity for the rest of the app.
-        Promise.resolve(API.flagsmithIdentify()).catch(() => {})
-        if (variant === 'single_page') {
-          this.props.history.replace('/getting-started')
-        } else {
-          this.props.history.replace(`/create${query}`)
-        }
+      resolveOnboardingEntry().then((variant) => {
+        this.props.history.replace(
+          variant === 'single_page' ? '/getting-started' : `/create${query}`,
+        )
       })
       return
     }
@@ -269,6 +247,12 @@ const App = class extends Component {
       pathname === '/getting-started' &&
       getStoredOnboardingVariant() === 'single_page'
 
+    // The usage dashboard says the same thing in its own banner, with the
+    // detail this one cannot reach.
+    const hasOwnQuotaBanner =
+      isOrganisationUsage(pathname) &&
+      Utils.getFlagsmithHasFeature('usage_dashboard')
+
     const projectId = this.getProjectId(this.props)
     const environmentId = this.getEnvironmentId(this.props)
 
@@ -287,8 +271,13 @@ const App = class extends Component {
       return <Maintenance />
     }
     const activeProject = OrganisationStore.getProject(projectId)
+    // Pages still read the project from ProjectStore (e.g. Edge identities),
+    // so wait for it as well as the organisation's project list
     const projectNotLoaded =
-      !activeProject && document.location.href.includes('project/')
+      document.location.href.includes('project/') &&
+      (!activeProject ||
+        !ProjectStore.model ||
+        `${ProjectStore.id}` !== `${projectId}`)
 
     if (this.props.isLoading) {
       return (
@@ -360,12 +349,14 @@ const App = class extends Component {
                     />
                     {user && (
                       <>
-                        <OrganisationLimit
-                          id={AccountStore.getOrganisation()?.id}
-                          organisationPlan={
-                            AccountStore.getOrganisation()?.subscription.plan
-                          }
-                        />
+                        {!hasOwnQuotaBanner && (
+                          <OrganisationLimit
+                            id={AccountStore.getOrganisation()?.id}
+                            organisationPlan={
+                              AccountStore.getOrganisation()?.subscription.plan
+                            }
+                          />
+                        )}
                         <div className='container announcement-container'>
                           <div>
                             <Announcement />

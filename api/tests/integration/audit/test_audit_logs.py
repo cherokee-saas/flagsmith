@@ -6,7 +6,6 @@ from django.urls import reverse
 from django.utils import timezone
 from freezegun import freeze_time
 from pytest_django.fixtures import SettingsWrapper
-from pytest_mock import MockerFixture
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -14,19 +13,7 @@ from audit.models import AuditLog
 from core.signals import create_audit_log_from_historical_record
 from features.models import FeatureState
 from features.workflows.core.models import ChangeRequest
-from organisations.subscriptions.metadata import BaseSubscriptionMetadata
 from users.models import FFAdminUser
-
-
-@pytest.fixture(autouse=True)
-def _subscription_metadata(mocker: MockerFixture) -> None:
-    metadata = BaseSubscriptionMetadata(
-        audit_log_visibility_days=None,
-    )
-    mocker.patch(
-        "organisations.models.Subscription.get_subscription_metadata",
-        return_value=metadata,
-    )
 
 
 def test_list_audit_logs__with_project_filter__makes_expected_queries(  # type: ignore[no-untyped-def]
@@ -439,4 +426,34 @@ def test_retrieve_audit_log__segment_override_created_for_feature_value__include
     assert audit_log_details["change_type"] == "UPDATE"
     assert audit_log_details["change_details"] == [
         {"field": "string_value", "old": "default_value", "new": "foo"},
+    ]
+
+
+def test_retrieve_audit_log__segment_override_created_through_flag_api__includes_change_details(
+    admin_client: APIClient,
+    environment: int,
+    environment_api_key: str,
+    feature: int,
+    segment: int,
+) -> None:
+    # Given
+    response = admin_client.patch(
+        f"/api/__future__/environments/{environment_api_key}/features/{feature}/",
+        {"segment_overrides": [{"segment": {"id": segment}, "enabled": True}]},
+        format="json",
+    )
+    assert response.status_code == status.HTTP_200_OK
+    [latest_audit_log, *_] = admin_client.get(
+        reverse("api-v1:audit-list"), {"environment": environment}
+    ).json()["results"]
+
+    # When
+    response = admin_client.get(
+        reverse("api-v1:audit-detail", args=[latest_audit_log["id"]])
+    )
+
+    # Then
+    assert response.json()["change_type"] == "CREATE"
+    assert response.json()["change_details"] == [
+        {"field": "enabled", "old": None, "new": True},
     ]

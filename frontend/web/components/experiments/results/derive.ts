@@ -1,6 +1,9 @@
 import moment from 'moment'
 import { ChartDataPoint, buildChartColorMap } from 'components/charts'
 import {
+  colorIconDanger,
+  colorIconSecondary,
+  colorIconSuccess,
   colorTextDanger,
   colorTextSecondary,
   colorTextSuccess,
@@ -62,6 +65,36 @@ export const getVariantIdentities = (
     }
   })
   return [control, ...treatments]
+}
+
+export type CompletedRollout = {
+  variant: VariantIdentity | null
+  message: string
+}
+
+const getRolledOutVariant = (
+  experiment: Experiment,
+): VariantIdentity | undefined => {
+  const [control, ...treatments] = getVariantIdentities(experiment.feature)
+  if (experiment.rollout_decision === 'control') return control
+  if (experiment.rollout_decision !== 'variant') return undefined
+  const index = (experiment.feature.multivariate_options ?? []).findIndex(
+    (mv) => mv.id === experiment.rollout_variant,
+  )
+  return treatments[index]
+}
+
+export const getCompletedRollout = (
+  experiment: Experiment,
+): CompletedRollout | null => {
+  if (experiment.rollout_decision === 'disable') {
+    return { message: 'Flag turned off for everyone.', variant: null }
+  }
+  const variant = getRolledOutVariant(experiment)
+  if (variant) return { message: 'rolled out to everyone.', variant }
+  return experiment.rollout_decision === 'variant'
+    ? { message: 'A variant was rolled out to everyone.', variant: null }
+    : null
 }
 
 // Exposure buckets are computed in UTC by the warehouse query
@@ -133,12 +166,21 @@ export const isLiftFavourable = (
   direction: MetricDirection,
 ): boolean => (direction === 'down' ? lift < 0 : lift > 0)
 
+export type LiftColourRole = 'fill' | 'text'
+
 export const getLiftColour = (
   lift: number,
   direction: MetricDirection,
+  role: LiftColourRole,
 ): string => {
-  if (direction === 'informational') return colorTextSecondary
-  return isLiftFavourable(lift, direction) ? colorTextSuccess : colorTextDanger
+  const isText = role === 'text'
+  if (direction === 'informational') {
+    return isText ? colorTextSecondary : colorIconSecondary
+  }
+  if (isLiftFavourable(lift, direction)) {
+    return isText ? colorTextSuccess : colorIconSuccess
+  }
+  return isText ? colorTextDanger : colorIconDanger
 }
 
 // Extreme rounded probabilities would read as certainties — hedge them.

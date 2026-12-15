@@ -62,29 +62,20 @@ Results of cache retrieval for environment document. `result` label is either `h
 Labels:
  - `result`
 
+### `flagsmith_experimentation_sdk_events`
+
+Counter.
+
+SDK events sent to Flagsmith for environments whose warehouse is the Flagsmith database. `result` label is either `accepted` or `rejected`.
+
+Labels:
+ - `result`
+
 ### `flagsmith_experimentation_warehouse_connection_verifications`
 
 Counter.
 
 Outcomes of connection verification attempts against customers&#x27; own data warehouses. `result` label is either `success` or `failure`.
-
-Labels:
- - `result`
-
-### `flagsmith_experimentation_warehouse_delivery_objects`
-
-Counter.
-
-Buffered S3 event objects processed by delivery to customers&#x27; own data warehouses. `result` label is `delivered` for objects inserted and archived, or `rejected` for objects the warehouse refused, which are moved aside and never retried.
-
-Labels:
- - `result`
-
-### `flagsmith_experimentation_warehouse_delivery_runs`
-
-Counter.
-
-Outcomes of per-connection runs delivering buffered event objects to customers&#x27; own data warehouses. `result` label is either `success` or `failure`; a failed run delivers nothing and is retried on the next tick.
 
 Labels:
  - `result`

@@ -5,6 +5,7 @@
 
   &__type-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: stretch;
     gap: 12px;
     margin-top: 8px;
@@ -15,11 +16,13 @@
     width: 180px;
   }
 
-  &__coming-soon {
+  &__type-badge {
     position: absolute;
     top: 12px;
     right: 12px;
-    font-size: var(--font-caption-xs-size);
+  }
+
+  &__coming-soon {
     font-weight: var(--font-weight-semibold);
     color: var(--color-text-warning);
     background: var(--color-surface-warning);

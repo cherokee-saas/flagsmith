@@ -1,3 +1,15 @@
+import { getApiErrorMessage } from 'common/utils/apiErrorMessage'
+
+// The API's own message, e.g. {"config": {"host": ["..."]}}, or null.
+export const getApiErrorDetail = (error: unknown): string | null =>
+  getApiErrorMessage(error, '') || null
+
+export const invalidIf = (
+  value: string,
+  isValid: boolean,
+  message: string,
+): string | false => !!value.trim() && !isValid && message
+
 export const getButtonLabel = (isEdit: boolean, isSaving: boolean): string => {
   if (isSaving) return isEdit ? 'Saving...' : 'Creating...'
   return isEdit ? 'Save changes' : 'Save and continue'
@@ -10,6 +22,11 @@ export const getWarehouseErrorMessage = (isEdit: boolean): string =>
 
 export const isMissingEventsTableDetail = (detail: string | null): boolean =>
   !!detail?.startsWith('Events table not found')
+
+export const STARTING_SAVE_ANYWAY = 'You can save anyway and test again later.'
+
+export const isWarehouseStartingDetail = (detail: string | null): boolean =>
+  !!detail?.startsWith('The SQL warehouse is starting.')
 
 const punctuate = (detail: string): string =>
   `${detail}${/[.!?]$/.test(detail) ? '' : '.'}`

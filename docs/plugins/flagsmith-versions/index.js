@@ -16,10 +16,12 @@ const fallback = (value) => (promise) => {
 };
 
 const fetchMavenVersions = async ({ groupId, artifactId }) => {
-    const data = await fetchJSON(
-        `https://central.sonatype.com/solrsearch/select?q=g:${groupId}+AND+a:${artifactId}&wt=json&core=gav`,
+    const response = await fetch(
+        `https://repo1.maven.org/maven2/${groupId.replaceAll('.', '/')}/${artifactId}/maven-metadata.xml`,
     );
-    return data.response.docs.map((doc) => doc.v);
+    if (!response.ok) throw new Error(await response.text());
+    const xml = await response.text();
+    return [...xml.matchAll(/<version>([^<]+)<\/version>/g)].map((match) => match[1]);
 };
 
 const fetchJavaVersions = async () =>
@@ -28,8 +30,11 @@ const fetchJavaVersions = async () =>
         artifactId: 'flagsmith-java-client',
     });
 
+const githubOptions = () =>
+    process.env.GITHUB_TOKEN ? { headers: { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } } : undefined;
+
 const fetchGitHubReleases = async (repo) => {
-    const data = await fetchJSON(`https://api.github.com/repos/${repo}/releases`);
+    const data = await fetchJSON(`https://api.github.com/repos/${repo}/releases`, githubOptions());
     return data.map((release) => (release.tag_name.startsWith('v') ? release.tag_name.slice(1) : release.tag_name));
 };
 
@@ -43,7 +48,10 @@ const fetchSwiftPMVersions = async () => fetchGitHubReleases('Flagsmith/flagsmit
 
 const fetchCocoapodsVersions = async () => {
     // retrieved from https://cocoapods.org/pods/FlagsmithClient
-    const data = await fetchJSON('https://api.github.com/repos/CocoaPods/Specs/contents/Specs/2/8/0/FlagsmithClient');
+    const data = await fetchJSON(
+        'https://api.github.com/repos/CocoaPods/Specs/contents/Specs/2/8/0/FlagsmithClient',
+        githubOptions(),
+    );
     return data.map((entry) => entry.name);
 };
 
@@ -88,7 +96,7 @@ export default async function fetchFlagsmithVersions(context, options) {
             const [js, nodejs, java, android, swiftpm, cocoapods, dotnet, rust, elixir, flutter] = await Promise.all(
                 [
                     fetchNpmVersions('@flagsmith/flagsmith'),
-                    fetchNpmVersions('flagsmith-nodejs'),
+                    fetchNpmVersions('@flagsmith/nodejs'),
                     fetchJavaVersions(),
                     fetchAndroidVersions(),
                     fetchSwiftPMVersions(),

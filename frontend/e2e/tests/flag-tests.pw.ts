@@ -15,9 +15,9 @@ test.describe('Flag Tests', () => {
       gotoProject,
       login,
       scrollBy,
+      selectEnvironment,
       tryItExpect,
       toggleFeature,
-      waitForElementClickable,
       waitForElementVisible,
       waitForFeatureSwitch,
       waitForToastsToClear,
@@ -33,15 +33,8 @@ test.describe('Flag Tests', () => {
 
     await gotoProject(E2E_TEST_PROJECT)
 
-    // Ensure we're on the Development environment
-    const isDevelopmentActive = await page.locator(byId('switch-environment-development-active')).isVisible().catch(() => false)
-
-    if (!isDevelopmentActive) {
-      log('Switching to development first')
-      await waitForElementClickable(byId('switch-environment-development'))
-      await click(byId('switch-environment-development'))
-      await waitForElementVisible(byId('switch-environment-development-active'))
-    }
+    log('Switching to development first')
+    await selectEnvironment('Development')
 
     log('Create Features')
     await click('#features-link')
@@ -99,11 +92,9 @@ test.describe('Flag Tests', () => {
 
     // Now we're definitely in development, switch to production
     log('Switching to production')
-    await waitForElementClickable(byId('switch-environment-production'))
-    await click(byId('switch-environment-production'))
+    await selectEnvironment('Production')
 
     log('Feature should be off under different environment')
-    await waitForElementVisible(byId('switch-environment-production-active'))
     await waitForFeatureSwitch('header_enabled', 'off')
 
     await visualSnapshot(page, 'features-list-production', testInfo)
@@ -114,6 +105,48 @@ test.describe('Flag Tests', () => {
     await deleteFeature('header_size')
     await deleteFeature('header_enabled')
   });
+
+  test('Value editor validates the value against the chosen format @oss', async ({
+    page,
+  }) => {
+    const {
+      click,
+      closeModal,
+      featureValueField,
+      gotoProject,
+      login,
+      waitForElementVisible,
+    } = createHelpers(page)
+
+    log('Login')
+    await login(E2E_USER, PASSWORD)
+    await gotoProject(E2E_TEST_PROJECT)
+    await waitForElementVisible(byId('features-page'))
+
+    log('Open the create feature drawer')
+    await click('#show-create-feature-btn')
+    await waitForElementVisible(featureValueField())
+
+    const formats = page.getByRole('group', { name: 'Value format' })
+    const validationError = page.locator('#language-validation-error')
+
+    log('Malformed XML reports an error against the .xml format')
+    await featureValueField().fill('<a></b>')
+    await formats.getByRole('button', { name: '.xml' }).click()
+    await expect(validationError).toBeVisible()
+
+    log('A well-formed document clears it')
+    await featureValueField().fill('<a>value</a>')
+    await expect(validationError).toHaveCount(0)
+
+    log('Invalid JSON reports against .json, valid JSON clears it')
+    await formats.getByRole('button', { name: '.json' }).click()
+    await expect(validationError).toBeVisible()
+    await featureValueField().fill('{ "colour": "blue" }')
+    await expect(validationError).toHaveCount(0)
+
+    await closeModal()
+  })
 
   test('Feature flags can have tags added and be archived @oss', async ({ page }, testInfo) => {
     const {
@@ -179,14 +212,11 @@ test.describe('Flag Tests', () => {
     })).toHaveCount(0, { timeout: LONG_TIMEOUT })
 
     log('Enable archived filter')
-    // Click on Tags filter button
-    await click(byId('table-filter-tags'))
-
-    // Click on archived filter option
-    await clickByText(/^archived/, '.table-filter-item')
-
-    // Close the filter dropdown
-    await click(byId('table-filter-tags'))
+    // The trigger's name includes the count of selected tags
+    const tagsFilter = page.getByRole('button', { name: /^Tags/ })
+    await tagsFilter.click()
+    await page.getByRole('dialog', { name: 'Tags' }).getByRole('button', { name: 'archived' }).click()
+    await tagsFilter.click()
 
     log('Verify archived feature is now visible')
     // Wait for the features list to update and verify archived feature appears

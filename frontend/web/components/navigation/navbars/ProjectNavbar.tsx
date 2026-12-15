@@ -1,6 +1,6 @@
 import React, { FC } from 'react'
 import NavSubLink from 'components/navigation/NavSubLink'
-import { barChart, gitBranch, gitCompare } from 'ionicons/icons'
+import { gitBranch } from 'ionicons/icons'
 import SegmentsIcon from 'components/icons/SegmentsIcon'
 import Permission, { useHasPermission } from 'common/providers/Permission'
 import AuditLogIcon from 'components/icons/AuditLogIcon'
@@ -27,6 +27,7 @@ const ProjectNavbar: FC<ProjectNavType> = ({ environmentId, projectId }) => {
   )
   return (
     <OverflowNav
+      label='More project pages'
       gap={3}
       key='project'
       containerClassName='px-2 pb-1 pb-md-0 pb-mb-0 bg-faint'
@@ -45,24 +46,22 @@ const ProjectNavbar: FC<ProjectNavType> = ({ environmentId, projectId }) => {
         Environments
       </NavSubLink>
       <NavSubLink
-        icon={<SegmentsIcon />}
+        icon={<SegmentsIcon fill='currentColor' />}
         id={`segments-link`}
         to={`/project/${projectId}/segments`}
       >
         Segments
       </NavSubLink>
-      {Utils.getFlagsmithHasFeature('feature_lifecycle') && (
-        <NavSubLink
-          icon={<Icon name='refresh' />}
-          id='lifecycle-link'
-          to={`/project/${projectId}/lifecycle`}
-          isActive={(_, location) =>
-            location.pathname.startsWith(`/project/${projectId}/lifecycle`)
-          }
-        >
-          Lifecycle
-        </NavSubLink>
-      )}
+      <NavSubLink
+        icon={<Icon name='refresh' />}
+        id='lifecycle-link'
+        to={`/project/${projectId}/lifecycle`}
+        isActive={(_, location) =>
+          location.pathname.startsWith(`/project/${projectId}/lifecycle`)
+        }
+      >
+        Lifecycle
+      </NavSubLink>
       <Permission
         level='project'
         permission={ProjectPermission.VIEW_AUDIT_LOG}
@@ -71,7 +70,7 @@ const ProjectNavbar: FC<ProjectNavType> = ({ environmentId, projectId }) => {
         {({ permission }) =>
           permission && (
             <NavSubLink
-              icon={<AuditLogIcon />}
+              icon={<AuditLogIcon fill='currentColor' />}
               id='audit-log-link'
               to={`/project/${projectId}/audit-log`}
               data-test='audit-log-link'
@@ -95,7 +94,7 @@ const ProjectNavbar: FC<ProjectNavType> = ({ environmentId, projectId }) => {
       )}
       {projectMetricsTooltipEnabled && (
         <NavSubLink
-          icon={barChart}
+          icon={<Icon name='bar-chart' />}
           to={`/project/${projectId}/reporting`}
           id='reporting-link'
           disabled
@@ -108,7 +107,7 @@ const ProjectNavbar: FC<ProjectNavType> = ({ environmentId, projectId }) => {
         </NavSubLink>
       )}
       <NavSubLink
-        icon={gitCompare}
+        icon={<Icon name='difference' />}
         id='compare-link'
         to={`/project/${projectId}/compare`}
       >

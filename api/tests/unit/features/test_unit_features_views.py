@@ -20,6 +20,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.forms import model_to_dict
 from django.urls import reverse
 from django.utils import timezone
+from flag_engine.segments.constants import IS_NOT_SET, IS_SET, NOT_EQUAL
 from freezegun import freeze_time
 from pytest_django import DjangoAssertNumQueries
 from pytest_django.fixtures import SettingsWrapper
@@ -60,8 +61,9 @@ from permissions.models import PermissionModel
 from projects.code_references.models import ScannedCodeReferences, VCSRepository
 from projects.models import Project, UserProjectPermission
 from projects.tags.models import Tag
-from segments.models import Segment
+from segments.models import Condition, Segment, SegmentRule
 from tests.types import (
+    EnableFeaturesFixture,
     WithEnvironmentPermissionsCallable,
     WithProjectPermissionsCallable,
 )
@@ -81,6 +83,72 @@ if typing.TYPE_CHECKING:
 now = timezone.now()
 two_hours_ago = now - timedelta(hours=2)
 one_hour_ago = now - timedelta(hours=1)
+
+
+@pytest.fixture()
+def payments_feature(project: Project) -> Feature:
+    feature: Feature = Feature.objects.create(name="payments", project=project)
+    return feature
+
+
+@pytest.fixture()
+def checkout_feature(project: Project) -> Feature:
+    feature: Feature = Feature.objects.create(
+        name="checkout",
+        project=project,
+        default_enabled=True,
+        initial_value="new checkout",
+    )
+    return feature
+
+
+@pytest.fixture()
+def checkout_prerequisites_segment(
+    environment: Environment,
+    project: Project,
+    checkout_feature: Feature,
+) -> Segment:
+    segment: Segment = Segment.objects.create(
+        name="checkout prerequisites", project=project
+    )
+    FeatureState.objects.create(
+        feature=checkout_feature,
+        environment=environment,
+        feature_segment=FeatureSegment.objects.create(
+            segment=segment, feature=checkout_feature, environment=environment
+        ),
+        enabled=False,
+    )
+    return segment
+
+
+@pytest.fixture()
+def payments_prerequisite_rule(
+    payments_feature: Feature,
+    checkout_prerequisites_segment: Segment,
+) -> SegmentRule:
+    rule: SegmentRule = SegmentRule.objects.create(
+        segment=checkout_prerequisites_segment, type=SegmentRule.ALL_RULE
+    )
+    Condition.objects.create(
+        rule=rule,
+        property=f'$.flags["{payments_feature.name}"].enabled',
+        operator=NOT_EQUAL,
+        value="true",
+    )
+    return rule
+
+
+@pytest.fixture()
+def client_api_key(environment: Environment) -> str:
+    api_key: str = environment.api_key
+    return api_key
+
+
+@pytest.fixture()
+def server_api_key(environment_api_key: EnvironmentAPIKey) -> str:
+    api_key: str = environment_api_key.key
+    return api_key
 
 
 def test_create_feature__with_owners__assigns_specified_owners(
@@ -108,7 +176,7 @@ def test_create_feature__with_owners__assigns_specified_owners(
     assert response_owners[0]["email"] == admin_user.email
 
 
-@mock.patch("features.views.trigger_feature_state_change_webhooks")
+@mock.patch("features.services.trigger_feature_state_change_webhooks")
 def test_delete_feature__with_feature_states__triggers_webhooks(
     mocked_trigger_fs_change_webhook: mock.MagicMock,
     project: Project,
@@ -475,7 +543,7 @@ def test_get_influx_data__default_period__calls_with_one_day(
     assert response.status_code == status.HTTP_200_OK
     mock_get_event_list.assert_called_once_with(
         feature_name=feature.name,
-        environment_id=str(environment.id),  # provided as a GET param
+        environment_id=environment.id,  # provided as a GET param
         date_start=one_day_ago,  # this is the default but can be provided as a GET param
         aggregate_every="24h",  # this is the default but can be provided as a GET param
     )
@@ -512,7 +580,7 @@ def test_get_influx_data__two_week_period__calls_with_fourteen_days(
     assert response.status_code == status.HTTP_200_OK
     mock_get_event_list.assert_called_once_with(
         feature_name=feature.name,
-        environment_id=str(environment.id),
+        environment_id=environment.id,
         date_start=date_start,
         aggregate_every="24h",
     )
@@ -538,6 +606,212 @@ def test_get_influx_data__malformed_period__returns_400(
     # Then
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert response.data[0] == "Malformed period supplied"
+
+
+@pytest.mark.parametrize(
+    "aggregate_every",
+    ["24", "h", "0h", "1y", "24h)", "24h |> drop()"],
+)
+def test_get_influx_data__invalid_aggregate_every__returns_400(
+    feature: Feature,
+    project: Project,
+    environment: Environment,
+    admin_client_new: APIClient,
+    mocker: MockerFixture,
+    aggregate_every: str,
+) -> None:
+    # Given
+    mock_get_event_list = mocker.patch(
+        "features.views.get_multiple_event_list_for_feature"
+    )
+    url = reverse(
+        "api-v1:projects:project-features-get-influx-data",
+        args=[project.id, feature.id],
+    )
+
+    # When
+    response = admin_client_new.get(
+        url,
+        {"environment_id": environment.id, "aggregate_every": aggregate_every},
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "aggregate_every" in response.json()
+    mock_get_event_list.assert_not_called()
+
+
+@pytest.mark.freeze_time("2023-01-19T09:09:47.325132+00:00")
+@pytest.mark.parametrize(
+    "aggregate_every",
+    ["30m", "1h", "7d", "1w"],
+)
+def test_get_influx_data__valid_aggregate_every__calls_with_aggregate_every(
+    feature: Feature,
+    project: Project,
+    environment: Environment,
+    admin_client_new: APIClient,
+    mocker: MockerFixture,
+    aggregate_every: str,
+) -> None:
+    # Given
+    mock_get_event_list = mocker.patch(
+        "features.views.get_multiple_event_list_for_feature",
+        return_value=[],
+    )
+    url = reverse(
+        "api-v1:projects:project-features-get-influx-data",
+        args=[project.id, feature.id],
+    )
+
+    # When
+    response = admin_client_new.get(
+        url,
+        {"environment_id": environment.id, "aggregate_every": aggregate_every},
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    mock_get_event_list.assert_called_once_with(
+        feature_name=feature.name,
+        environment_id=environment.id,
+        date_start=timezone.now() - timedelta(days=1),
+        aggregate_every=aggregate_every,
+    )
+
+
+FEATURE_ANALYTICS_URL_NAMES = [
+    "api-v1:projects:project-features-get-influx-data",
+    "api-v1:projects:project-features-get-evaluation-data",
+]
+
+
+@pytest.fixture()
+def mock_feature_analytics(mocker: MockerFixture) -> list[mock.MagicMock]:
+    return [
+        mocker.patch(
+            "features.views.get_multiple_event_list_for_feature", return_value=[]
+        ),
+        mocker.patch("features.views.get_feature_evaluation_data", return_value=[]),
+    ]
+
+
+@pytest.mark.parametrize("url_name", FEATURE_ANALYTICS_URL_NAMES)
+def test_feature_analytics__view_project_and_environment_permissions__returns_200(
+    staff_client: APIClient,
+    with_project_permissions: WithProjectPermissionsCallable,
+    with_environment_permissions: WithEnvironmentPermissionsCallable,
+    project: Project,
+    feature: Feature,
+    environment: Environment,
+    mock_feature_analytics: list[mock.MagicMock],
+    url_name: str,
+) -> None:
+    # Given
+    with_project_permissions([VIEW_PROJECT])  # type: ignore[call-arg]
+    with_environment_permissions([VIEW_ENVIRONMENT])  # type: ignore[call-arg]
+    url = reverse(url_name, args=[project.id, feature.id])
+
+    # When
+    response = staff_client.get(url, {"environment_id": environment.id})
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert any(mocked.called for mocked in mock_feature_analytics)
+
+
+@pytest.mark.parametrize("url_name", FEATURE_ANALYTICS_URL_NAMES)
+def test_feature_analytics__no_project_permission__returns_404(
+    staff_client: APIClient,
+    with_environment_permissions: WithEnvironmentPermissionsCallable,
+    project: Project,
+    feature: Feature,
+    environment: Environment,
+    mock_feature_analytics: list[mock.MagicMock],
+    url_name: str,
+) -> None:
+    # Given
+    with_environment_permissions([VIEW_ENVIRONMENT])  # type: ignore[call-arg]
+    url = reverse(url_name, args=[project.id, feature.id])
+
+    # When
+    response = staff_client.get(url, {"environment_id": environment.id})
+
+    # Then
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert not any(mocked.called for mocked in mock_feature_analytics)
+
+
+@pytest.mark.parametrize("url_name", FEATURE_ANALYTICS_URL_NAMES)
+def test_feature_analytics__feature_outside_project__returns_404(
+    admin_client_new: APIClient,
+    project: Project,
+    environment: Environment,
+    organisation_two_project_one: Project,
+    mock_feature_analytics: list[mock.MagicMock],
+    url_name: str,
+) -> None:
+    # Given
+    other_feature = Feature.objects.create(
+        name="other_feature", project=organisation_two_project_one
+    )
+    url = reverse(url_name, args=[project.id, other_feature.id])
+
+    # When
+    response = admin_client_new.get(url, {"environment_id": environment.id})
+
+    # Then
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert not any(mocked.called for mocked in mock_feature_analytics)
+
+
+@pytest.mark.parametrize("url_name", FEATURE_ANALYTICS_URL_NAMES)
+@pytest.mark.parametrize(
+    "other_environment",
+    [
+        lazy_fixture("project_two_environment"),
+        lazy_fixture("organisation_two_project_one_environment_one"),
+    ],
+)
+def test_feature_analytics__environment_outside_feature_project__returns_404(
+    admin_client_new: APIClient,
+    project: Project,
+    feature: Feature,
+    other_environment: Environment,
+    mock_feature_analytics: list[mock.MagicMock],
+    url_name: str,
+) -> None:
+    # Given
+    url = reverse(url_name, args=[project.id, feature.id])
+
+    # When
+    response = admin_client_new.get(url, {"environment_id": other_environment.id})
+
+    # Then
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert not any(mocked.called for mocked in mock_feature_analytics)
+
+
+@pytest.mark.parametrize("url_name", FEATURE_ANALYTICS_URL_NAMES)
+def test_feature_analytics__no_environment_permission__returns_404(
+    staff_client: APIClient,
+    with_project_permissions: WithProjectPermissionsCallable,
+    project: Project,
+    feature: Feature,
+    environment: Environment,
+    mock_feature_analytics: list[mock.MagicMock],
+    url_name: str,
+) -> None:
+    # Given
+    with_project_permissions([VIEW_PROJECT])  # type: ignore[call-arg]
+    url = reverse(url_name, args=[project.id, feature.id])
+
+    # When
+    response = staff_client.get(url, {"environment_id": environment.id})
+
+    # Then
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert not any(mocked.called for mocked in mock_feature_analytics)
 
 
 def test_create_feature__regular_user_with_mv_options__returns_403(
@@ -704,6 +978,201 @@ def test_get_flags__environment_with_overrides__returns_environment_default(
     )
 
 
+def test_get_flags__unknown_feature_filter__returns_404(
+    api_client: APIClient,
+    environment: Environment,
+    feature: Feature,
+) -> None:
+    # Given
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=environment.api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/?feature=unknown_feature")
+
+    # Then
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+def test_get_flags__empty_feature_filter__returns_all_flags(
+    api_client: APIClient,
+    environment: Environment,
+    feature: Feature,
+    feature_with_value: Feature,
+) -> None:
+    # Given
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=environment.api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/?feature=")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert {flag["feature"]["name"] for flag in response.json()} == {
+        feature.name,
+        feature_with_value.name,
+    }
+
+
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        pytest.param(
+            [('$.flags["payments"].enabled', NOT_EQUAL, "true")],
+            id="flags_bracket_notation",
+        ),
+        pytest.param(
+            [("$.flags.payments.enabled", NOT_EQUAL, "true")],
+            id="flags_dot_notation",
+        ),
+        pytest.param(
+            [
+                ('$.flags["payments"].enabled', NOT_EQUAL, "true"),
+                ("$.environment.name", IS_SET, None),
+            ],
+            id="and_environment_dot_notation",
+        ),
+        pytest.param(
+            [
+                ('$.flags["payments"].enabled', NOT_EQUAL, "true"),
+                ('$.environment["name"]', IS_SET, None),
+            ],
+            id="and_environment_bracket_notation",
+        ),
+    ],
+)
+def test_get_flags__prerequisite_disabled__returns_dependent_disabled(
+    conditions: list[tuple[str, str, str | None]],
+    api_client: APIClient,
+    client_api_key: str,
+    payments_feature: Feature,
+    checkout_prerequisites_segment: Segment,
+) -> None:
+    # Given
+    rule = SegmentRule.objects.create(
+        segment=checkout_prerequisites_segment, type=SegmentRule.ALL_RULE
+    )
+    for property_, operator, value in conditions:
+        Condition.objects.create(
+            rule=rule, property=property_, operator=operator, value=value
+        )
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=client_api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert {flag["feature"]["name"]: flag["enabled"] for flag in response.json()} == {
+        "payments": False,
+        "checkout": False,
+    }
+
+
+@pytest.mark.parametrize("identity_property", ["beta_tester", "$.identity.identifier"])
+def test_get_flags__dependency_for_some_identities__returns_dependent_default(
+    identity_property: str,
+    api_client: APIClient,
+    client_api_key: str,
+    payments_prerequisite_rule: SegmentRule,
+) -> None:
+    # Given
+    Condition.objects.create(
+        rule=SegmentRule.objects.create(
+            rule=payments_prerequisite_rule, type=SegmentRule.ALL_RULE
+        ),
+        property=identity_property,
+        operator=IS_NOT_SET,
+    )
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=client_api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert {flag["feature"]["name"]: flag["enabled"] for flag in response.json()} == {
+        "payments": False,
+        "checkout": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "api_key, expected_flags",
+    [
+        (lazy_fixture("client_api_key"), {"checkout": False}),
+        (lazy_fixture("server_api_key"), {"payments": False, "checkout": False}),
+    ],
+)
+def test_get_flags__server_key_only_prerequisite__returns_dependent_disabled(
+    api_key: str,
+    expected_flags: dict[str, bool],
+    api_client: APIClient,
+    payments_feature: Feature,
+    payments_prerequisite_rule: SegmentRule,
+) -> None:
+    # Given
+    payments_feature.is_server_key_only = True
+    payments_feature.save()
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert {
+        flag["feature"]["name"]: flag["enabled"] for flag in response.json()
+    } == expected_flags
+
+
+@pytest.mark.parametrize("hide_disabled_flags", [False, True])
+def test_get_flags__enabled_server_key_only_prerequisite_with_client_key__returns_dependent_only(
+    hide_disabled_flags: bool,
+    api_client: APIClient,
+    environment: Environment,
+    client_api_key: str,
+    payments_feature: Feature,
+    payments_prerequisite_rule: SegmentRule,
+) -> None:
+    # Given
+    environment.hide_disabled_flags = hide_disabled_flags
+    environment.save()
+    payments_feature.is_server_key_only = True
+    payments_feature.save()
+    FeatureState.objects.filter(
+        feature=payments_feature, environment=environment, feature_segment=None
+    ).update(enabled=True)
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=client_api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert {flag["feature"]["name"]: flag["enabled"] for flag in response.json()} == {
+        "checkout": True,
+    }
+
+
+def test_get_flags__hide_disabled_flags__hides_dependent(
+    api_client: APIClient,
+    environment: Environment,
+    client_api_key: str,
+    payments_prerequisite_rule: SegmentRule,
+) -> None:
+    # Given
+    environment.hide_disabled_flags = True
+    environment.save()
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=client_api_key)
+
+    # When
+    response = api_client.get("/api/v1/flags/")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == []
+
+
 @pytest.mark.parametrize("cache_flags_seconds", [0, 30])
 def test_sdk_feature_states_get__no_identifier__returns_feature_list(
     api_client: APIClient,
@@ -732,6 +1201,7 @@ def test_sdk_feature_states_get__no_identifier__returns_feature_list(
             "feature_segment": None,
             "feature_state_value": None,
             "identity": None,
+            "reason": "STATIC",
         },
     ]
     assert response.json()[0]["feature"]["name"] == feature.name
@@ -784,6 +1254,11 @@ def test_SDKFeatureStates_get__given_identifier__responds_200_with_feature_list(
             "feature_segment": None,
             "feature_state_value": None,
             "identity": None if is_new_identity else identity.id,
+            "reason": (
+                "STATIC"
+                if is_new_identity
+                else "TARGETING_MATCH; segment=identity_overrides"
+            ),
         },
     ]
     assert response.json()[0]["feature"]["name"] == feature.name
@@ -836,6 +1311,11 @@ def test_sdk_feature_states_get__identifier_and_existing_feature__returns_featur
         "feature_segment": None,
         "feature_state_value": None,
         "identity": None if is_new_identity else identity.id,
+        "reason": (
+            "STATIC"
+            if is_new_identity
+            else "TARGETING_MATCH; segment=identity_overrides"
+        ),
     }
     assert response.json()["feature"]["name"] == feature.name
     assert Identity.objects.filter(identifier=identifier).exists()
@@ -898,6 +1378,7 @@ def test_sdk_feature_states_get__existing_feature_filter__returns_feature(
         "feature_segment": None,
         "feature_state_value": None,
         "identity": None,
+        "reason": "STATIC",
     }
 
 
@@ -914,6 +1395,68 @@ def test_sdk_feature_states_get__missing_feature_filter__returns_404(
 
     # Then
     assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.parametrize("transform", [str.upper, str.lower])
+def test_sdk_feature_states_get__feature_filter_with_different_case__returns_feature(
+    api_client: APIClient,
+    environment: Environment,
+    feature: Feature,
+    feature_state: FeatureState,
+    transform: typing.Callable[[str], str],
+) -> None:
+    # Given
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=environment.api_key)
+    requested_name = transform(feature.name)
+    assert requested_name != feature.name
+
+    # When
+    response = api_client.get(f"/api/v1/flags/?feature={requested_name}")
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["id"] == feature_state.id
+    assert response.json()["feature"]["name"] == feature.name
+
+
+@pytest.mark.parametrize("transform", [str.upper, str.lower])
+def test_sdk_feature_states_get__identifier_and_feature_filter_with_different_case__returns_feature(
+    api_client: APIClient,
+    environment: Environment,
+    feature: Feature,
+    identity: Identity,
+    transform: typing.Callable[[str], str],
+) -> None:
+    # Given
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=environment.api_key)
+    requested_name = transform(feature.name)
+    assert requested_name != feature.name
+
+    # When
+    response = api_client.get(
+        f"/api/v1/flags/{identity.identifier}?feature={requested_name}"
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["feature"]["name"] == feature.name
+
+
+def test_get_flags__multivariate_feature__expected_num_queries(
+    api_client: APIClient,
+    environment: Environment,
+    feature: Feature,
+    multivariate_feature: Feature,
+    django_assert_num_queries: DjangoAssertNumQueries,
+) -> None:
+    # Given
+    api_client.credentials(HTTP_X_ENVIRONMENT_KEY=environment.api_key)
+    api_client.get("/api/v1/flags/")
+
+    # When / Then
+    with django_assert_num_queries(2):
+        response = api_client.get("/api/v1/flags/")
+    assert response.status_code == status.HTTP_200_OK
 
 
 @pytest.mark.parametrize(
@@ -976,7 +1519,7 @@ def test_get_flags__hide_sensitive_data_enabled__returns_nulled_fields(
         "initial_value",
         "default_enabled",
     ]
-    fs_sensitive_fields = ["id", "environment", "identity", "feature_segment"]
+    fs_sensitive_fields = ["id", "environment", "identity", "feature_segment", "reason"]
 
     # Then
     assert response.status_code == status.HTTP_200_OK
@@ -1465,6 +2008,21 @@ def test_get_flags__environment_never_evaluated__records_first_evaluation(
         {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15"
         },
+        {"User-Agent": "flagsmith-cli/2.0.0 (linux/amd64)"},
+        {"User-Agent": "flagsmith-edge-proxy/unknown"},
+        {"User-Agent": "flagsmith-edge-proxy-python/unknown"},
+        {
+            "Flagsmith-SDK-User-Agent": "flagsmith-cli/2.0.0",
+            "User-Agent": "flagsmith-python-sdk/6.0.0",
+        },
+    ],
+    ids=[
+        "no-headers",
+        "browser",
+        "cli",
+        "edge-proxy",
+        "edge-proxy-python",
+        "cli-sdk-header-takes-precedence",
     ],
 )
 def test_get_flags__sdk_not_identified__does_not_record_first_evaluation(
@@ -1606,7 +2164,7 @@ def test_list_feature_states__nested_environment_view_set__returns_expected_coun
     v2_feature_state.clone(env=environment, version=3, live_from=timezone.now())
 
     # When
-    with django_assert_num_queries(8):
+    with django_assert_num_queries(9):
         response = admin_client_new.get(base_url)
 
     # Then
@@ -1901,6 +2459,93 @@ def test_create_feature__name_does_not_match_regex__returns_400(
         response.json()["name"][0]
         == f"Feature name must match regex: {project.feature_name_regex}"
     )
+
+
+@pytest.mark.parametrize(
+    "only_allow_lower_case_feature_names, feature_name, expected_error",
+    [
+        (False, "my feature", "Feature name cannot contain whitespace."),
+        (False, "my\tfeature", "Feature name cannot contain whitespace."),
+        (True, "My_Feature", "Feature name must be lower case."),
+    ],
+)
+def test_create_feature__invalid_name_format__returns_400(
+    admin_client_new: APIClient,
+    project: Project,
+    enable_features: EnableFeaturesFixture,
+    only_allow_lower_case_feature_names: bool,
+    feature_name: str,
+    expected_error: str,
+) -> None:
+    # Given
+    enable_features("feature_name_validation")
+    project.only_allow_lower_case_feature_names = only_allow_lower_case_feature_names
+    project.save()
+
+    # When
+    response = admin_client_new.post(
+        f"/api/v1/projects/{project.id}/features/",
+        data={"name": feature_name, "type": "STANDARD", "project": project.id},
+        format="json",
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["name"] == [expected_error]
+    assert not Feature.objects.filter(project=project, name=feature_name).exists()
+
+
+@pytest.mark.parametrize(
+    "only_allow_lower_case_feature_names, feature_name",
+    [(False, "My_Feature"), (True, "my_feature")],
+)
+def test_create_feature__valid_name_format__returns_201(
+    admin_client_new: APIClient,
+    project: Project,
+    enable_features: EnableFeaturesFixture,
+    only_allow_lower_case_feature_names: bool,
+    feature_name: str,
+) -> None:
+    # Given
+    enable_features("feature_name_validation")
+    project.only_allow_lower_case_feature_names = only_allow_lower_case_feature_names
+    project.save()
+
+    # When
+    response = admin_client_new.post(
+        f"/api/v1/projects/{project.id}/features/",
+        data={"name": feature_name, "type": "STANDARD", "project": project.id},
+        format="json",
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_201_CREATED
+    assert response.json()["name"] == feature_name
+
+
+def test_update_feature__existing_name_violates_format__returns_200(
+    admin_client_new: APIClient,
+    project: Project,
+    enable_features: EnableFeaturesFixture,
+) -> None:
+    # Given
+    enable_features("feature_name_validation")
+    feature = Feature.objects.create(name="Legacy Feature", project=project)
+    project.only_allow_lower_case_feature_names = True
+    project.feature_name_regex = "^[a-z_]+$"
+    project.save()
+
+    # When
+    response = admin_client_new.put(
+        f"/api/v1/projects/{project.id}/features/{feature.id}/",
+        data={"name": feature.name, "description": "Updated"},
+        format="json",
+    )
+
+    # Then
+    assert response.status_code == status.HTTP_200_OK
+    feature.refresh_from_db()
+    assert feature.description == "Updated"
 
 
 def test_create_feature__valid_data__creates_audit_log(
@@ -2664,6 +3309,9 @@ def test_create_segment_override__max_limit_reached__returns_400(
         url, data=json.dumps(data), content_type="application/json"
     )
     assert response.status_code == status.HTTP_201_CREATED
+
+    another_segment = Segment.objects.create(name="Another segment", project=project)
+    data["feature_segment"] = {"segment": another_segment.id}
 
     # When
     response = admin_client_new.post(
@@ -5464,6 +6112,43 @@ def test_remove_group_owners__enforce_owners_user_owners_remain__returns_200(
     )
 
     # Then — allowed because user owner still exists
+    assert response.status_code == status.HTTP_200_OK
+    feature.refresh_from_db()
+    assert group not in feature.group_owners.all()
+    assert admin_user in feature.owners.all()
+
+
+def test_remove_group_owners__enforce_owners_nonexistent_group_id_in_request__returns_200(
+    admin_client_new: APIClient,
+    project: Project,
+    feature: Feature,
+    admin_user: FFAdminUser,
+    organisation: Organisation,
+) -> None:
+    # Given
+    project.enforce_feature_owners = True
+    project.save()
+    group = UserPermissionGroup.objects.create(
+        name="Test Group", organisation=organisation
+    )
+    feature.owners.add(admin_user)
+    feature.group_owners.add(group)
+    nonexistent_group_id = group.id + 9999
+
+    url = reverse(
+        "api-v1:projects:project-features-remove-group-owners",
+        args=[project.id, feature.id],
+    )
+    # A stale/non-existent group ID alongside a real one should not inflate
+    # the removal count and block a legitimate removal.
+    data = {"group_ids": [group.id, nonexistent_group_id]}
+
+    # When
+    response = admin_client_new.post(
+        url, data=json.dumps(data), content_type="application/json"
+    )
+
+    # Then
     assert response.status_code == status.HTTP_200_OK
     feature.refresh_from_db()
     assert group not in feature.group_owners.all()

@@ -92,6 +92,24 @@ paths:
                     reason:
                       type: string
                       nullable: true
+                    metadata:
+                      description: 'Additional, non-evaluation data about a feature state.'
+                      type: object
+                      properties:
+                        experiment:
+                          description: Represents the experiment a feature state is part of. Only present while the experiment is running.
+                          type: object
+                          properties:
+                            id:
+                              type: integer
+                            name:
+                              type: string
+                            in_experiment:
+                              type: boolean
+                          required:
+                            - id
+                            - in_experiment
+                            - name
                   required:
                     - enabled
                     - feature
@@ -155,6 +173,225 @@ paths:
         - sdk
 components:
   schemas:
+    DependencyConflictDetailSegmentCondition:
+      type: object
+      properties:
+        property:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Property
+        operator:
+          allOf:
+            - $ref: '#/components/schemas/Operator2a7Enum'
+          title: Operator
+        value:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Value
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Description
+      required:
+        - property
+        - operator
+        - value
+        - description
+      title: SegmentCondition
+    DependencyConflictDetailSegmentRule:
+      type: object
+      properties:
+        type:
+          allOf:
+            - $ref: '#/components/schemas/TypeC8eEnum'
+          title: Type
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyConflictDetailSegmentCondition'
+          title: Conditions
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyConflictDetailSegmentRule'
+          title: Rules
+      required:
+        - type
+        - conditions
+      title: SegmentRule
+    DependencyEdgeSegmentCondition:
+      type: object
+      properties:
+        property:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Property
+        operator:
+          allOf:
+            - $ref: '#/components/schemas/Operator2a7Enum'
+          title: Operator
+        value:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Value
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Description
+      required:
+        - property
+        - operator
+        - value
+        - description
+      title: SegmentCondition
+    DependencyEdgeSegmentRule:
+      type: object
+      properties:
+        type:
+          allOf:
+            - $ref: '#/components/schemas/TypeC8eEnum'
+          title: Type
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyEdgeSegmentCondition'
+          title: Conditions
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyEdgeSegmentRule'
+          title: Rules
+      required:
+        - type
+        - conditions
+      title: SegmentRule
+    DependencyListSegmentCondition:
+      type: object
+      properties:
+        property:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Property
+        operator:
+          allOf:
+            - $ref: '#/components/schemas/Operator2a7Enum'
+          title: Operator
+        value:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Value
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Description
+      required:
+        - property
+        - operator
+        - value
+        - description
+      title: SegmentCondition
+    DependencyListSegmentRule:
+      type: object
+      properties:
+        type:
+          allOf:
+            - $ref: '#/components/schemas/TypeC8eEnum'
+          title: Type
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyListSegmentCondition'
+          title: Conditions
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyListSegmentRule'
+          title: Rules
+      required:
+        - type
+        - conditions
+      title: SegmentRule
+    FeatureIsReferencedDetailSegmentCondition:
+      type: object
+      properties:
+        property:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Property
+        operator:
+          allOf:
+            - $ref: '#/components/schemas/Operator2a7Enum'
+          title: Operator
+        value:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Value
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Description
+      required:
+        - property
+        - operator
+        - value
+        - description
+      title: SegmentCondition
+    FeatureIsReferencedDetailSegmentRule:
+      type: object
+      properties:
+        type:
+          allOf:
+            - $ref: '#/components/schemas/TypeC8eEnum'
+          title: Type
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/FeatureIsReferencedDetailSegmentCondition'
+          title: Conditions
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/FeatureIsReferencedDetailSegmentRule'
+          title: Rules
+      required:
+        - type
+        - conditions
+      title: SegmentRule
+    Operator2a7Enum:
+      type: string
+      enum:
+        - EQUAL
+        - GREATER_THAN
+        - LESS_THAN
+        - LESS_THAN_INCLUSIVE
+        - CONTAINS
+        - GREATER_THAN_INCLUSIVE
+        - NOT_CONTAINS
+        - NOT_EQUAL
+        - REGEX
+        - PERCENTAGE_SPLIT
+        - MODULO
+        - IS_SET
+        - IS_NOT_SET
+        - IN
+    TypeC8eEnum:
+      type: string
+      enum:
+        - ALL
+        - ANY
+        - NONE
     TypeD77Enum:
       description: |-
         * `STANDARD` - STANDARD
@@ -195,6 +432,24 @@ components:
         - name
         - project
       title: V1EnvironmentDocumentResponse
+    V1EnvironmentDocumentResponseExperimentMetadata:
+      description: Represents the experiment a feature state is part of. Only present while the experiment is running.
+      type: object
+      properties:
+        id:
+          type: integer
+          title: Id
+        name:
+          type: string
+          title: Name
+        in_experiment:
+          type: boolean
+          title: In Experiment
+      required:
+        - id
+        - name
+        - in_experiment
+      title: ExperimentMetadata
     V1EnvironmentDocumentResponseFeature:
       description: 'Represents a Flagsmith feature, defined at project level.'
       type: object
@@ -255,6 +510,8 @@ components:
           items:
             $ref: '#/components/schemas/V1EnvironmentDocumentResponseMultivariateFeatureStateValue'
           title: Multivariate Feature State Values
+        metadata:
+          $ref: '#/components/schemas/V1EnvironmentDocumentResponseFeatureStateMetadata'
       required:
         - feature
         - enabled
@@ -263,6 +520,14 @@ components:
         - feature_segment
         - multivariate_feature_state_values
       title: FeatureState
+    V1EnvironmentDocumentResponseFeatureStateMetadata:
+      description: 'Additional, non-evaluation data about a feature state.'
+      type: object
+      properties:
+        experiment:
+          $ref: '#/components/schemas/V1EnvironmentDocumentResponseExperimentMetadata'
+      additionalProperties: true
+      title: FeatureStateMetadata
     V1EnvironmentDocumentResponseIdentityOverride:
       description: 'Represents an identity override, defining feature states specific to an identity.'
       type: object
@@ -358,7 +623,7 @@ components:
       properties:
         operator:
           allOf:
-            - $ref: '#/components/schemas/V1EnvironmentDocumentResponseSegmentConditionOperatorEnum'
+            - $ref: '#/components/schemas/Operator2a7Enum'
           title: Operator
         value:
           type: string
@@ -371,30 +636,13 @@ components:
         - value
         - property_
       title: SegmentCondition
-    V1EnvironmentDocumentResponseSegmentConditionOperatorEnum:
-      type: string
-      enum:
-        - EQUAL
-        - GREATER_THAN
-        - LESS_THAN
-        - LESS_THAN_INCLUSIVE
-        - CONTAINS
-        - GREATER_THAN_INCLUSIVE
-        - NOT_CONTAINS
-        - NOT_EQUAL
-        - REGEX
-        - PERCENTAGE_SPLIT
-        - MODULO
-        - IS_SET
-        - IS_NOT_SET
-        - IN
     V1EnvironmentDocumentResponseSegmentRule:
       description: Represents a rule within a segment used by Flagsmith engine. Root rules usually contain nested rules.
       type: object
       properties:
         type:
           allOf:
-            - $ref: '#/components/schemas/V1EnvironmentDocumentResponseSegmentRuleTypeEnum'
+            - $ref: '#/components/schemas/TypeC8eEnum'
           title: Type
         rules:
           type: array
@@ -411,12 +659,6 @@ components:
         - rules
         - conditions
       title: SegmentRule
-    V1EnvironmentDocumentResponseSegmentRuleTypeEnum:
-      type: string
-      enum:
-        - ALL
-        - ANY
-        - NONE
     V1IdentitiesRequest:
       description: |-
         `/api/v1/identities/` request.
@@ -491,6 +733,24 @@ components:
         - flags
         - traits
       title: V1IdentitiesResponse
+    V1IdentitiesResponseExperimentMetadata:
+      description: Represents the experiment a feature state is part of. Only present while the experiment is running.
+      type: object
+      properties:
+        id:
+          type: integer
+          title: Id
+        name:
+          type: string
+          title: Name
+        in_experiment:
+          type: boolean
+          title: In Experiment
+      required:
+        - id
+        - name
+        - in_experiment
+      title: ExperimentMetadata
     V1IdentitiesResponseFeature:
       description: 'Represents a Flagsmith feature, defined at project level.'
       type: object
@@ -510,6 +770,14 @@ components:
         - name
         - type
       title: Feature
+    V1IdentitiesResponseFeatureStateMetadata:
+      description: 'Additional, non-evaluation data about a feature state.'
+      type: object
+      properties:
+        experiment:
+          $ref: '#/components/schemas/V1IdentitiesResponseExperimentMetadata'
+      additionalProperties: true
+      title: FeatureStateMetadata
     V1IdentitiesResponseTrait:
       description: Represents a key-value pair associated with an identity.
       type: object
@@ -555,6 +823,8 @@ components:
             - type: string
             - type: 'null'
           title: Reason
+        metadata:
+          $ref: '#/components/schemas/V1IdentitiesResponseFeatureStateMetadata'
       required:
         - feature
         - enabled

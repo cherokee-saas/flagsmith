@@ -1,6 +1,6 @@
 from datetime import date
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypeAlias, TypedDict
 
 if TYPE_CHECKING:
     from app_analytics.models import Resource
@@ -21,11 +21,23 @@ KnownSDK = Literal[
     "flagsmith-swift-ios-sdk",
 ]
 
+# Flagsmith clients that call SDK endpoints, but are not SDKs
+# integrated into customer code.
+KnownNonSDKClient = Literal[
+    "flagsmith-cli",
+    "flagsmith-edge-proxy",
+    "flagsmith-edge-proxy-python",
+]
+
+KnownClient = Literal[KnownSDK, KnownNonSDKClient]
+
 PeriodType = Literal[
     "current_billing_period",
     "previous_billing_period",
     "90_day_period",
 ]
+
+UsageGroupByType = Literal["project", "environment"]
 
 
 class DownsampleSize(StrEnum):
@@ -62,11 +74,15 @@ class AnnotatedAPIUsageBucket(TypedDict):
     created_at__date: date
     labels: "Labels"
     resource: "Resource"
+    project_id: NotRequired[int | None]
+    environment_id: NotRequired[int | None]
 
 
 class AnnotatedAPIUsageKey(NamedTuple):
     date: date
     labels: tuple[tuple["Label", str], ...]
+    project_id: int | None = None
+    environment_id: int | None = None
 
 
 # Optional labels Flagsmith stores for API usage and feature evaluation data.
@@ -80,3 +96,8 @@ InputLabel = Label | Literal["sdk_user_agent"]
 
 Labels: TypeAlias = dict[Label, str]
 InputLabels: TypeAlias = dict[InputLabel, str]
+
+
+class DailyUsageData(NamedTuple):
+    dates: list[str]
+    daily_totals_by_resource: dict[str, list[int]]

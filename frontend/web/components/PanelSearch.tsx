@@ -9,11 +9,12 @@ import React, {
   CSSProperties,
 } from 'react'
 import { AutoSizer, List } from 'react-virtualized'
+import classNames from 'classnames'
 import Popover from './base/Popover'
+import TableFilterItem from './tables/TableFilterItem'
+import BareButton from './base/forms/BareButton'
 import Input from './base/forms/Input'
 import Icon from './icons/Icon'
-import { IonIcon } from '@ionic/react'
-import { chevronDown, chevronUp } from 'ionicons/icons'
 import Button from './base/forms/Button'
 import Paging from './Paging'
 import lodashFilter from 'lodash/filter'
@@ -21,6 +22,7 @@ import find from 'lodash/find'
 import orderBy from 'lodash/orderBy'
 import Panel from './base/grid/Panel'
 import Utils from 'common/utils/utils'
+import { colorIconAction, colorIconSecondary } from 'common/theme/tokens'
 import { SortOrder } from 'common/types/requests'
 
 export type SortOption = {
@@ -128,8 +130,7 @@ const PanelSearch = <T,>(props: PanelSearchProps<T>): ReactElement => {
   }, [propSearch, internalSearch, exact, filter, filterRow, items, sortItems])
 
   const handleSort = useCallback(
-    (e: React.MouseEvent<HTMLAnchorElement>, sortOption: SortOption) => {
-      e.preventDefault()
+    (sortOption: SortOption) => {
       if (sortOption.value === sortBy) {
         const newSortOrder =
           sortOrder === SortOrder.ASC ? SortOrder.DESC : SortOrder.ASC
@@ -271,47 +272,38 @@ const PanelSearch = <T,>(props: PanelSearchProps<T>): ReactElement => {
             {sorting && (
               <Row className='mr-3 position-relative'>
                 <Popover
-                  renderTitle={(toggle: () => void, isActive: boolean) => (
-                    <a
-                      onClick={toggle}
-                      className='flex-row'
-                      style={{ color: isActive ? '#6837FC' : '#656d7b' }}
+                  aria-label='Sort'
+                  renderTrigger={(triggerProps, isActive) => (
+                    <BareButton
+                      {...triggerProps}
+                      className={classNames(
+                        'flex-row',
+                        isActive ? 'text-action' : 'text-secondary',
+                      )}
                     >
                       <span className='mr-1'>
                         <Icon
                           name='height'
-                          fill={isActive ? '#6837FC' : '#656d7b'}
+                          fill={isActive ? colorIconAction : colorIconSecondary}
                         />
                       </span>
                       {currentSort ? currentSort.label : 'Unsorted'}
-                    </a>
+                    </BareButton>
                   )}
                 >
-                  {(toggle: () => void) => (
+                  {(close) => (
                     <div>
                       {sorting.map((sortOption, i) => (
-                        <a
+                        <TableFilterItem
                           key={i}
-                          className='table-filter-item'
-                          href='#'
-                          onClick={(e) => {
-                            handleSort(e, sortOption)
-                            toggle()
+                          title={sortOption.label}
+                          isActive={currentSort?.value === sortOption.value}
+                          sortOrder={sortOrder ?? SortOrder.ASC}
+                          onClick={() => {
+                            handleSort(sortOption)
+                            close()
                           }}
-                        >
-                          <Row space className='px-3 align-items-center py-2'>
-                            <div>{sortOption.label}</div>
-                            {currentSort?.value === sortOption.value && (
-                              <IonIcon
-                                icon={
-                                  sortOrder === SortOrder.ASC
-                                    ? chevronUp
-                                    : chevronDown
-                                }
-                              />
-                            )}
-                          </Row>
-                        </a>
+                        />
                       ))}
                     </div>
                   )}
